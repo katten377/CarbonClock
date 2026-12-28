@@ -1,0 +1,51 @@
+name: macOS
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  universal:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: |
+          rustup update stable
+          rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          clang -fobjc-arc -fblocks -fsyntax-only src-tauri/src/mac.m
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target
+          key: universal-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: universal-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+      - run: npm ci && npm test && npm run build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --features custom-protocol
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles app
+      - name: Verify both architectures and launch QA profile
+        run: |
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/CarbonClock.app
+          exe="$app/Contents/MacOS/carbonclock"
+          lipo -verify_arch arm64 x86_64 "$exe"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --strict --deep "$app"
+          export TMPDIR="$(mktemp -d)/"
+          "$exe" --qa --tray &
+          pid=$!
+          sleep 7
+          kill -0 "$pid"
+          test -s "${TMPDIR}CarbonClock-QA/clock.sqlite"
+          kill "$pid"
+          ditto -c -k --keepParent "$app" CarbonClock-macOS-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarbonClock-macOS
+          path: CarbonClock-macOS-universal.zip

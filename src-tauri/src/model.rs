@@ -1,0 +1,561 @@
+use anyhow::{ensure, Result};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Timelike};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use uuid::Uuid;
+pub fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+pub const MIN: i64 = 60000;
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct Subject {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub daily: i64,
+    pub weekly: i64,
+    pub archived: bool,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub days: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<NaiveDate>,
+    pub start: i64,
+    pub end: i64,
+    pub enabled: bool,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Prefs {
+    pub theme: String,
+    pub accent: String,
+    pub lang: String,
+    pub pomo: bool,
+    // Omit the default to preserve the checksum of pre-0.3 backups.
+    #[serde(skip_serializing_if = "enabled")]
+    pub sync_breaks: bool,
+    pub work: i64,
+    pub short: i64,
+    pub long: i64,
+    pub cycles: i64,
+    pub auto_resume: bool,
+    pub eyes: bool,
+    pub interval: i64,
+    pub seconds: i64,
+    pub show_end: bool,
+    pub muted: bool,
+    pub rules: Vec<Rule>,
+    pub opacity: u8,
+    pub title: bool,
+    pub through: bool,
+    pub hotkey: String,
+    pub remember: bool,
+    pub period: String,
+    pub filter: Option<Vec<String>>,
+    pub selected: String,
+}
+fn enabled(value: &bool) -> bool {
+    *value
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            accent: "amber".into(),
+            lang: "auto".into(),
+            pomo: false,
+            sync_breaks: true,
+            work: 25,
+            short: 5,
+            long: 15,
+            cycles: 4,
+            auto_resume: false,
+            eyes: true,
+            interval: 20,
+            seconds: 20,
+            show_end: true,
+            muted: false,
+            rules: vec![],
+            opacity: 90,
+            title: true,
+            through: false,
+            hotkey: "M".into(),
+            remember: false,
+            period: "week".into(),
+            filter: None,
+            selected: String::new(),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+pub struct Profile {
+    pub subjects: Vec<Subject>,
+    pub prefs: Prefs,
+}
+fn valid_id(x: &str) -> bool {
+    Uuid::parse_str(x).is_ok()
+}
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        let p = &self.prefs;
+        ensure!(
+            ["light", "dark", "system"].contains(&p.theme.as_str())
+                && ["amber", "mist", "brick", "steel", "mint"].contains(&p.accent.as_str())
+                && ["auto", "ru", "en"].contains(&p.lang.as_str()),
+            "invalid"
+        );
+        ensure!(
+            (1..=240).contains(&p.interval)
+                && (5..=600).contains(&p.seconds)
+                && (1..=240).contains(&p.work)
+                && (1..=120).contains(&p.short)
+                && (1..=120).contains(&p.long)
+                && (1..=20).contains(&p.cycles)
+                && p.opacity <= 100,
+            "invalid"
+        );
+        ensure!(
+            p.hotkey.len() == 1
+                && p.hotkey.as_bytes()[0].is_ascii_uppercase()
+                && ["day", "week", "month", "year", "range"].contains(&p.period.as_str()),
+            "invalid"
+        );
+        let mut ids = HashSet::new();
+        for s in &self.subjects {
+            ensure!(
+                valid_id(&s.id)
+                    && ids.insert(&s.id)
+                    && !s.name.trim().is_empty()
+                    && s.name.chars().count() <= 120
+                    && (0..=1440).contains(&s.daily)
+                    && (0..=10080).contains(&s.weekly),
+                "invalid"
+            );
+            ensure!(
+                s.color.is_empty()
+                    || (s.color.starts_with('#')
+                        && s.color.len() == 7
+                        && s.color[1..].bytes().all(|v| v.is_ascii_hexdigit())),
+                "invalid"
+            );
+        }
+        for r in &p.rules {
+            ensure!(
+                valid_id(&r.id)
+                    && ids.insert(&r.id)
+                    && (r.date.is_some() == r.days.is_empty())
+                    && r.days.iter().all(|d| *d < 7)
+                    && r.start != r.end
+                    && (0..1440).contains(&r.start)
+                    && (0..1440).contains(&r.end)
+                    && r.name.chars().count() <= 120,
+                "invalid"
+            )
+        }
+        Ok(())
+    }
+}
+impl Prefs {
+    #[cfg(test)]
+    pub fn blocked(&self, day: u32, m: i64) -> bool {
+        self.blocked_on(day, m, None)
+    }
+    fn blocked_on(&self, day: u32, m: i64, date: Option<NaiveDate>) -> bool {
+        self.rules.iter().filter(|r| r.enabled).any(|r| {
+            let (today, yesterday) = match r.date {
+                Some(target) => (
+                    date == Some(target),
+                    date.and_then(|d| d.pred_opt()) == Some(target),
+                ),
+                None => (r.days.contains(&day), r.days.contains(&((day + 6) % 7))),
+            };
+            if r.start < r.end {
+                today && m >= r.start && m < r.end
+            } else {
+                (today && m >= r.start) || (yesterday && m < r.end)
+            }
+        })
+    }
+    pub fn cover_limit(&self, t: DateTime<FixedOffset>, max_ms: i64) -> i64 {
+        if self.rules.is_empty() {
+            return max_ms;
+        }
+        if self.suppressed(t) {
+            return 0;
+        }
+        let mut d = MIN - t.timestamp_millis().rem_euclid(MIN);
+        while d <= max_ms {
+            let local = (t + chrono::Duration::milliseconds(d))
+                .with_timezone(&Local)
+                .fixed_offset();
+            if self.suppressed(local) {
+                return d;
+            }
+            d += MIN;
+        }
+        max_ms
+    }
+    pub fn suppressed(&self, t: DateTime<FixedOffset>) -> bool {
+        self.blocked_on(
+            t.weekday().num_days_from_monday(),
+            (t.hour() * 60 + t.minute()) as i64,
+            Some(t.date_naive()),
+        )
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Segment {
+    pub id: String,
+    pub date: String,
+    pub start: i64,
+    pub end: i64,
+    pub ms: i64,
+    pub offset: i32,
+    pub zone: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Session {
+    pub id: String,
+    pub subject: String,
+    pub start: i64,
+    pub end: i64,
+    pub recovered: bool,
+    pub segments: Vec<Segment>,
+}
+impl Session {
+    pub fn new(subject: String, now: i64) -> Self {
+        Self {
+            id: id(),
+            subject,
+            start: now,
+            end: now,
+            recovered: false,
+            segments: vec![],
+        }
+    }
+    pub fn total(&self) -> i64 {
+        self.segments.iter().map(|s| s.ms).sum()
+    }
+    pub fn validate(&self, subjects: &HashSet<&str>, ids: &mut HashSet<String>) -> Result<()> {
+        ensure!(
+            subjects.contains(self.subject.as_str())
+                && valid_id(&self.id)
+                && ids.insert(self.id.clone())
+                && DateTime::from_timestamp_millis(self.start).is_some()
+                && DateTime::from_timestamp_millis(self.end).is_some(),
+            "invalid"
+        );
+        for s in &self.segments {
+            let off = FixedOffset::east_opt(s.offset).ok_or_else(|| anyhow::anyhow!("invalid"))?;
+            let date = NaiveDate::parse_from_str(&s.date, "%Y-%m-%d")?;
+            ensure!(
+                valid_id(&s.id)
+                    && ids.insert(s.id.clone())
+                    && (1..=86400000).contains(&s.ms)
+                    && s.end.checked_sub(s.start) == Some(s.ms)
+                    && s.zone.len() <= 256,
+                "invalid"
+            );
+            for t in [s.start, s.end - 1] {
+                ensure!(
+                    DateTime::from_timestamp_millis(t).map(|t| t.with_timezone(&off).date_naive())
+                        == Some(date),
+                    "invalid"
+                )
+            }
+        }
+        Ok(())
+    }
+    // The monotonic delta owns duration. UTC and offset only place it on the calendar.
+    fn append(&mut self, mut t: DateTime<FixedOffset>, mut delta: i64, join: bool, zone: &str) {
+        while delta > 0 {
+            let ms = delta.min(
+                86400000
+                    - i64::from(t.time().num_seconds_from_midnight()) * 1000
+                    - i64::from(t.timestamp_subsec_millis()),
+            );
+            let date = t.date_naive().to_string();
+            let start = t.timestamp_millis();
+            let offset = t.offset().local_minus_utc();
+            let last = self.segments.last_mut().filter(|s| {
+                join && s.date == date && s.offset == offset && s.zone == zone && s.end == start
+            });
+            if let Some(s) = last {
+                s.ms += ms;
+                s.end += ms
+            } else {
+                self.segments.push(Segment {
+                    id: id(),
+                    start,
+                    end: start + ms,
+                    ms,
+                    date,
+                    offset,
+                    zone: zone.to_string(),
+                })
+            }
+            self.end = start + ms;
+            t += chrono::Duration::milliseconds(ms);
+            delta -= ms;
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Rest {
+    pub id: String,
+    pub eye: bool,
+    pub pomo: bool,
+    pub long: bool,
+    pub until: i64,
+    pub eye_until: i64,
+    pub pomo_until: i64,
+    pub hide_until: i64,
+    pub from_work: bool,
+}
+#[derive(Clone, Debug)]
+pub struct Sample {
+    pub tick: i64,
+    pub elapsed: i64,
+    pub wall: DateTime<FixedOffset>,
+    pub idle: i64,
+    pub asleep: bool,
+    pub zone: String,
+}
+impl Sample {
+    pub fn local(tick: i64, elapsed: i64, idle: i64, asleep: bool, zone: String) -> Self {
+        Self {
+            tick,
+            elapsed,
+            wall: Local::now().fixed_offset(),
+            idle,
+            asleep,
+            zone,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Timer {
+    pub current: Option<Session>,
+    pub running: bool,
+    pub rest: Option<Rest>,
+    pub work: i64,
+    pub eye: i64,
+    pub cycles: i64,
+    pub blocked: bool,
+    pub last: Sample,
+    pub version: u64,
+    join: bool,
+    anchor: DateTime<FixedOffset>,
+}
+impl Timer {
+    pub fn new(s: Sample) -> Self {
+        Self {
+            current: None,
+            running: false,
+            rest: None,
+            work: 0,
+            eye: 0,
+            cycles: 0,
+            blocked: false,
+            version: 0,
+            join: false,
+            anchor: s.wall,
+            last: s,
+        }
+    }
+    pub fn start(&mut self, subject: String) {
+        self.current = Some(Session::new(subject, self.last.wall.timestamp_millis()));
+        self.resume()
+    }
+    pub fn resume(&mut self) {
+        if self.current.is_some() && self.rest.is_none() {
+            self.running = true;
+            self.anchor = self.last.wall;
+            self.join = false;
+            self.version += 1
+        }
+    }
+    pub fn pause(&mut self) {
+        self.running = false;
+        self.join = false;
+        self.version += 1
+    }
+    pub fn stop(&mut self, switching: bool) -> Option<Session> {
+        self.pause();
+        if !switching {
+            self.work = 0;
+            self.cycles = 0
+        }
+        self.current.take()
+    }
+    pub fn cancel(&mut self) {
+        if self.rest.take().is_some() {
+            self.pause()
+        }
+    }
+    pub fn reset(&mut self) {
+        self.cancel();
+        self.work = 0;
+        self.eye = 0
+    }
+    pub fn prefs_changed(&mut self, old: &Prefs, p: &Prefs) {
+        if p.muted != old.muted {
+            self.reset();
+            self.cycles = 0
+        }
+        if p.pomo != old.pomo || p.work != old.work || p.cycles != old.cycles {
+            self.work = 0;
+            self.cycles = 0
+        }
+        if p.eyes != old.eyes || p.interval != old.interval {
+            self.eye = 0
+        }
+        if let Some(r) = self.rest.as_mut() {
+            if !p.pomo {
+                r.pomo = false
+            }
+            if !p.eyes {
+                r.eye = false;
+                r.hide_until = 0
+            }
+            let deadline =
+                (if r.eye { r.eye_until } else { 0 }).max(if r.pomo { r.pomo_until } else { 0 });
+            if deadline != r.until {
+                r.until = deadline;
+                r.id = id();
+                r.from_work = false
+            }
+            if !r.pomo && !r.eye {
+                self.cancel()
+            }
+        }
+        self.apply_rule(p);
+    }
+    fn apply_rule(&mut self, p: &Prefs) {
+        let b = p.suppressed(self.last.wall);
+        if b != self.blocked {
+            self.reset();
+            self.blocked = b;
+            self.version += 1
+        }
+    }
+    // Align the deadlines without crediting unfinished work to a Pomodoro cycle.
+    pub fn eye_remaining(&self, p: &Prefs) -> i64 {
+        let eye = p.interval * MIN - self.eye;
+        let work = p.work * MIN - self.work;
+        if self.running && p.pomo && p.sync_breaks && work <= eye + 5 * MIN {
+            work
+        } else {
+            eye
+        }
+    }
+    pub fn advance(&mut self, s: Sample, p: &Prefs, command_pause: bool) {
+        let dt = s.tick - self.last.tick;
+        let discontinuity = s.elapsed - self.last.elapsed - dt > 1000
+            || !(0..=10000).contains(&dt)
+            || s.asleep
+            || self.last.asleep;
+        let jump = (s.wall.timestamp_millis() - self.last.wall.timestamp_millis() - dt).abs()
+            > 1000
+            || s.wall.offset() != self.last.wall.offset()
+            || s.zone != self.last.zone;
+        if discontinuity {
+            if self.running || self.rest.is_some() {
+                self.pause()
+            }
+            self.reset();
+            self.anchor = s.wall;
+            self.last = s;
+            self.apply_rule(p);
+            return;
+        }
+        let working = self.running;
+        let suppressed = self.blocked || p.muted;
+        if working && dt > 0 {
+            self.current
+                .as_mut()
+                .unwrap()
+                .append(self.anchor, dt, self.join, &self.last.zone);
+            self.join = true;
+            if !suppressed && p.pomo {
+                self.work += dt
+            }
+        }
+        self.anchor += chrono::Duration::milliseconds(dt);
+        if jump {
+            self.anchor = s.wall;
+            self.join = false;
+            self.cancel()
+        }
+        self.last = s;
+        let finished = self.work >= p.work * MIN && p.pomo && !suppressed && working;
+        if finished {
+            self.cycles += 1;
+            self.work = 0
+        }
+        self.apply_rule(p);
+        if self.blocked || p.muted || suppressed || jump {
+            return;
+        }
+        let idle = self.last.idle;
+        if let Some(r) = &self.rest {
+            if self.last.tick >= r.until {
+                let auto = r.from_work && p.auto_resume && (0..MIN).contains(&idle);
+                self.cancel();
+                if auto {
+                    self.resume()
+                }
+            }
+            return;
+        }
+        if idle >= MIN || idle < 0 {
+            if idle >= MIN.max(p.seconds * 1000) {
+                self.eye = 0
+            }
+            return;
+        }
+        if p.eyes {
+            self.eye += dt
+        }
+        let pomo = finished && !command_pause;
+        let eye = p.eyes
+            && ((pomo && p.sync_breaks)
+                || (self.eye >= p.interval * MIN && (command_pause || self.eye_remaining(p) <= 0)));
+        if !eye && !pomo {
+            return;
+        }
+        let long = pomo && self.cycles % p.cycles == 0;
+        let length = if pomo {
+            if long {
+                p.long
+            } else {
+                p.short
+            }
+        } else {
+            0
+        } * MIN;
+        let eye_ms = if eye { p.seconds * 1000 } else { 0 };
+        if length >= p.seconds * 1000 || eye {
+            self.eye = 0
+        }
+        self.pause();
+        self.rest = Some(Rest {
+            id: id(),
+            eye,
+            pomo,
+            long,
+            until: self.last.tick + length.max(eye_ms),
+            eye_until: self.last.tick + eye_ms,
+            pomo_until: self.last.tick + length,
+            hide_until: if eye && !p.show_end {
+                self.last.tick + eye_ms
+            } else {
+                0
+            },
+            from_work: working && !command_pause,
+        });
+    }
+}

@@ -1,0 +1,62 @@
+import { localDay } from "./lib.ts";
+export const date = (d) => new Date(d + "T12:00:00");
+export function shift(d, n) {
+  let x = date(d);
+  x.setDate(x.getDate() + n);
+  return localDay(x);
+}
+export const monday = (d) => shift(d, -(date(d).getDay() + 6) % 7);
+export function bounds(d, period, start, end) {
+  const year = d.slice(0, 4);
+  if (period === "range") return start > end ? [end, start] : [start, end];
+  if (period === "week") return [monday(d), shift(monday(d), 6)];
+  if (period === "year") return [year + "-01-01", year + "-12-31"];
+  if (period === "month") {
+    const x = date(d);
+    x.setMonth(x.getMonth() + 1, 0);
+    return [d.slice(0, 8) + "01", localDay(x)];
+  }
+  return [d, d];
+}
+export function aggregate(sessions, filter, from, to, day) {
+  const allowed = filter === null ? null : new Set(filter);
+  const days = new Map(),
+    rows = new Map(),
+    detail = [];
+  let total = 0;
+  for (const s of sessions) {
+    if (allowed && !allowed.has(s.subject)) continue;
+    let ms = 0,
+      first;
+    for (const x of s.segments) {
+      days.set(x.date, (days.get(x.date) || 0) + x.ms);
+      if (x.date >= from && x.date <= to) {
+        rows.set(s.subject, (rows.get(s.subject) || 0) + x.ms);
+        total += x.ms;
+      }
+      if (day === x.date) {
+        ms += x.ms;
+        first ??= x;
+      }
+    }
+    if (ms > 0)
+      detail.push({
+        subject: s.subject,
+        ms,
+        recovered: s.recovered,
+        time: new Date(first.start + 1000 * first.offset)
+          .toISOString()
+          .slice(11, 16),
+      });
+  }
+  return { rows, days, detail, total };
+}
+// Baseline uses all activities so filtering cannot change the meaning of a color.
+export function quartiles(totals) {
+  const values = totals.filter((x) => x > 0).sort((a, b) => a - b);
+  if (!values.length) return [];
+  return [1, 2, 3].map((i) => values[Math.ceil((i * values.length) / 4) - 1]);
+}
+export function intensity(ms, cuts) {
+  return ms <= 0 ? 0 : 1 + cuts.filter((c) => ms > c).length;
+}

@@ -1,0 +1,310 @@
+use crate::model::Sample;
+use std::{
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::{AppHandle, Manager};
+use windows_sys::Win32::{
+    Foundation::*,
+    Globalization::GetUserDefaultUILanguage,
+    Graphics::Gdi::*,
+    System::{
+        Registry::*, RemoteDesktop::*, SystemInformation::GetTickCount64, Time::*,
+        WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+    },
+    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+pub static MOVED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static LOCK: AtomicBool = AtomicBool::new(false);
+static SLEEP: AtomicBool = AtomicBool::new(false);
+pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
+pub static DISPLAY: AtomicBool = AtomicBool::new(false);
+pub static EXIT: AtomicBool = AtomicBool::new(false);
+
+pub fn tick() -> i64 {
+    unsafe {
+        let mut ms = 0;
+        QueryUnbiasedInterruptTimePrecise(&mut ms);
+        (ms / 10000) as i64
+    }
+}
+pub fn russian(lang: &str) -> bool {
+    lang == "ru" || lang == "auto" && unsafe { GetUserDefaultUILanguage() & 0x3ff == 25 }
+}
+pub fn sample() -> Sample {
+    unsafe {
+        let mut last = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as _,
+            dwTime: 0,
+        };
+        let idle = if GetLastInputInfo(&mut last) != 0 {
+            (GetTickCount64() as u32).wrapping_sub(last.dwTime) as i64
+        } else {
+            -1
+        };
+        let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        GetDynamicTimeZoneInformation(&mut z);
+        let zone = String::from_utf16_lossy(&z.TimeZoneKeyName)
+            .trim_end_matches('\0')
+            .to_string();
+        Sample::local(
+            tick(),
+            GetTickCount64() as i64,
+            idle,
+            LOCK.load(Ordering::SeqCst) || SLEEP.load(Ordering::SeqCst),
+            zone,
+        )
+    }
+}
+unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+    match m {
+        WM_WTSSESSION_CHANGE => {
+            match w as u32 {
+                WTS_SESSION_LOCK | WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => {
+                    LOCK.store(true, Ordering::SeqCst)
+                }
+                WTS_SESSION_UNLOCK | WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => {
+                    LOCK.store(false, Ordering::SeqCst)
+                }
+                _ => {}
+            }
+            INTERRUPT.store(true, Ordering::SeqCst);
+        }
+        WM_POWERBROADCAST => match w as u32 {
+            PBT_APMSUSPEND => {
+                SLEEP.store(true, Ordering::SeqCst);
+                INTERRUPT.store(true, Ordering::SeqCst);
+            }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                SLEEP.store(false, Ordering::SeqCst);
+                INTERRUPT.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        },
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMECHANGE => {
+            DISPLAY.store(true, Ordering::SeqCst)
+        }
+        WM_QUERYENDSESSION => {
+            INTERRUPT.store(true, Ordering::SeqCst);
+        }
+        WM_ENDSESSION if w != 0 => EXIT.store(true, Ordering::SeqCst),
+
+        _ => {}
+    }
+    DefSubclassProc(h, m, w, l)
+}
+pub fn subscribe(app: &AppHandle) {
+    let h = app.get_webview_window("main").unwrap().hwnd().unwrap().0 as HWND;
+    unsafe {
+        SetWindowSubclass(h, Some(events), 1, 0);
+        WTSRegisterSessionNotification(h, 0);
+    }
+}
+pub fn hotkey(old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let h = null_mut();
+    unsafe {
+        let key = new.as_bytes()[0];
+        if RegisterHotKey(
+            h,
+            1000 + key as i32,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            key as u32,
+        ) == 0
+        {
+            return false;
+        }
+        if !old.is_empty() {
+            UnregisterHotKey(h, 1000 + old.as_bytes()[0] as i32);
+        }
+        true
+    }
+}
+pub fn key_pressed() -> bool {
+    unsafe {
+        let mut msg = MSG::default();
+        PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0
+    }
+}
+pub fn file(save: bool) -> Option<PathBuf> {
+    unsafe {
+        let mut name = [0u16; 32768];
+        let initial = wide("CarbonClock.json");
+        if save {
+            name[..initial.len()].copy_from_slice(&initial)
+        }
+        let filter = wide("CarbonClock (*.json)\0*.json\0");
+        let ext = wide("json");
+        let mut o = OPENFILENAMEW::default();
+        o.lStructSize = std::mem::size_of_val(&o) as _;
+        o.lpstrFile = name.as_mut_ptr();
+        o.nMaxFile = name.len() as _;
+        o.lpstrFilter = filter.as_ptr();
+        o.lpstrDefExt = ext.as_ptr();
+        o.Flags = OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        let ok = if save {
+            GetSaveFileNameW(&mut o)
+        } else {
+            GetOpenFileNameW(&mut o)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let path = PathBuf::from(String::from_utf16_lossy(
+            &name[..name.iter().position(|v| *v == 0)?],
+        ));
+        path.extension()?
+            .eq_ignore_ascii_case("json")
+            .then_some(path)
+    }
+}
+pub fn startup(set: Option<bool>) -> bool {
+    unsafe {
+        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let label = wide("CarbonClock");
+        let mut h = null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | if set.is_some() { KEY_SET_VALUE } else { 0 },
+            &mut h,
+        ) != 0
+        {
+            return false;
+        }
+        if let Some(enabled) = set {
+            if enabled {
+                let path = wide(&format!(
+                    "\"{}\" --tray",
+                    std::env::current_exe().unwrap().display()
+                ));
+                RegSetValueExW(
+                    h,
+                    label.as_ptr(),
+                    0,
+                    REG_SZ,
+                    path.as_ptr().cast(),
+                    (path.len() * 2) as _,
+                );
+            } else {
+                RegDeleteValueW(h, label.as_ptr());
+            }
+        }
+        let value = RegQueryValueExW(
+            h,
+            label.as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ) == 0;
+        RegCloseKey(h);
+        value
+    }
+}
+pub fn dark() -> bool {
+    unsafe {
+        let mut v = 0u32;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut v as *mut u32).cast(),
+            &mut 4,
+        );
+        v == 0
+    }
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Placement {
+    x: i32,
+    y: i32,
+    dx: f64,
+    dy: f64,
+    right: bool,
+    bottom: bool,
+}
+fn work_area(x: i32, y: i32) -> Option<RECT> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of_val(&info) as _;
+        (GetMonitorInfoW(mon, &mut info) != 0).then_some(info.rcWork)
+    }
+}
+pub fn placement(window: &tauri::WebviewWindow) -> Option<Placement> {
+    let pos = window.outer_position().ok()?;
+    let size = window.outer_size().ok()?;
+    let (x, y) = (pos.x, pos.y);
+    let r = work_area(x, y)?;
+    let left = x - r.left;
+    let top = y - r.top;
+    let right = r.right - x - size.width as i32;
+    let bottom = r.bottom - y - size.height as i32;
+    let k = window.scale_factor().ok()?;
+    Some(Placement {
+        x,
+        y,
+        dx: left.min(right).max(0) as f64 / k,
+        dy: top.min(bottom).max(0) as f64 / k,
+        right: right < left,
+        bottom: bottom < top,
+    })
+}
+pub fn mini_pos(app: &AppHandle, point: Option<Placement>) {
+    let Some(window) = app.get_webview_window("mini") else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    // Older builds persisted the initial top-right position as if it were a drag.
+    let p = point
+        .filter(|p| !(p.right && !p.bottom && (p.dx - 16.).abs() < 0.6 && (p.dy - 16.).abs() < 0.6))
+        .unwrap_or(Placement {
+            x: 0,
+            y: 0,
+            right: false,
+            bottom: false,
+            dx: 16.,
+            dy: 16.,
+        });
+    let Some(r) = work_area(p.x, p.y) else { return };
+    let k = window.scale_factor().unwrap_or(1.);
+    let dx = (p.dx * k).round() as i32;
+    let dy = (p.dy * k).round() as i32;
+    let x = if p.right {
+        r.right - size.width as i32 - dx
+    } else {
+        r.left + dx
+    };
+    let y = if p.bottom {
+        r.bottom - size.height as i32 - dy
+    } else {
+        r.top + dy
+    };
+    let _ = window.set_position(tauri::PhysicalPosition::new(
+        x.min(r.right - size.width as i32).max(r.left),
+        y.min(r.bottom - size.height as i32).max(r.top),
+    ));
+}
+pub fn click_through(window: &tauri::WebviewWindow) -> Option<bool> {
+    let h = window.hwnd().ok()?.0 as HWND;
+    let style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+    Some(style & WS_EX_TRANSPARENT != 0)
+}

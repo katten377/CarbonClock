@@ -1,0 +1,455 @@
+use crate::{db::*, model::*};
+use chrono::{DateTime, Duration};
+fn at(t: i64) -> Sample {
+    Sample {
+        tick: t,
+        elapsed: t,
+        wall: DateTime::parse_from_rfc3339("2026-12-31T23:50:00+03:00").unwrap()
+            + Duration::milliseconds(t),
+        asleep: false,
+        idle: 0,
+        zone: "test".into(),
+    }
+}
+fn go(t: &mut Timer, p: &Prefs, d: i64) {
+    let target = t.last.tick + d;
+    while t.last.tick < target {
+        t.advance(at(target.min(t.last.tick + 10000)), p, false)
+    }
+}
+fn plain() -> Prefs {
+    Prefs {
+        eyes: false,
+        ..Prefs::default()
+    }
+}
+#[test]
+fn midnight() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &plain(), 30 * MIN);
+    let s = t.current.unwrap();
+    assert_eq!(s.total(), 30 * MIN);
+    assert_eq!(
+        s.segments.iter().map(|s| s.ms).collect::<Vec<_>>(),
+        [10 * MIN, 20 * MIN]
+    );
+    assert_eq!(s.segments[1].date, "2027-01-01")
+}
+#[test]
+fn pause_midnight() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &plain(), 5 * MIN);
+    t.pause();
+    go(&mut t, &plain(), 10 * MIN);
+    t.resume();
+    go(&mut t, &plain(), 15 * MIN);
+    assert_eq!(
+        t.current
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| s.ms)
+            .collect::<Vec<_>>(),
+        [5 * MIN, 15 * MIN]
+    );
+}
+#[test]
+fn gap_no_phantom() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    t.advance(at(3000), &plain(), false);
+    t.advance(at(800000), &plain(), false);
+    assert!(!t.running);
+    assert_eq!(t.current.unwrap().total(), 3000)
+}
+#[test]
+fn four_cycles() {
+    let mut t = Timer::new(at(0));
+    let p = Prefs {
+        pomo: true,
+        work: 1,
+        ..plain()
+    };
+    t.start(id());
+    for i in 1..=4 {
+        go(&mut t, &p, 59000);
+        t.pause();
+        go(&mut t, &p, 3000);
+        assert!(t.rest.is_none());
+        t.resume();
+        go(&mut t, &p, 1000);
+        let r = t.rest.as_ref().unwrap();
+        assert_eq!(r.long, i == 4);
+        assert_eq!(t.cycles, i);
+        let len = r.until - t.last.tick;
+        assert_eq!(len, if i == 4 { 15 * MIN } else { 5 * MIN });
+        go(&mut t, &p, len);
+        assert!(!t.running);
+        t.resume();
+    }
+    assert_eq!(t.current.unwrap().total(), 4 * MIN)
+}
+#[test]
+fn mixed_and_hidden() {
+    let mut t = Timer::new(at(0));
+    let p = Prefs {
+        pomo: true,
+        work: 1,
+        interval: 1,
+        show_end: false,
+        ..Prefs::default()
+    };
+    t.start(id());
+    go(&mut t, &p, MIN);
+    let r = t.rest.unwrap();
+    assert!(r.eye && r.pomo);
+    assert_eq!(r.hide_until, 80000);
+    assert_eq!(r.until - r.hide_until, 280000)
+}
+#[test]
+fn idle_eye() {
+    let mut t = Timer::new(at(0));
+    let p = Prefs::default();
+    go(&mut t, &p, 20 * MIN);
+    assert!(t.rest.is_some());
+    assert!(t.current.is_none());
+    go(&mut t, &p, 20000);
+    assert!(!t.running && t.current.is_none())
+}
+#[test]
+fn midnight_rule() {
+    let p = Prefs {
+        rules: vec![Rule {
+            date: None,
+            id: id(),
+            enabled: true,
+            days: vec![3],
+            start: 1439,
+            end: 2,
+            name: "".into(),
+        }],
+        ..Prefs::default()
+    };
+    assert!(p.blocked(3, 1439) && p.blocked(4, 1) && !p.blocked(4, 2));
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &p, 12 * MIN);
+    assert!(t.running && !t.blocked);
+    assert_eq!(t.eye, 0);
+    assert_eq!(t.current.unwrap().total(), 12 * MIN)
+}
+#[test]
+fn recovery_and_import() {
+    let dir = std::env::temp_dir().join(format!("carbon-test-{}", id()));
+    let mut db = Store::open(&dir).unwrap();
+    let mut t = Timer::new(at(0));
+    let sub = id();
+    let mut profile = Profile::default();
+    profile.subjects.push(Subject {
+        id: sub.clone(),
+        name: "A".into(),
+        ..Subject::default()
+    });
+    t.start(sub.clone());
+    go(&mut t, &plain(), 95 * MIN);
+    db.save(&t, None, Some(&profile), None).unwrap();
+    go(&mut t, &plain(), 2000);
+    drop(db);
+    let db = Store::open(&dir).unwrap();
+    assert!(db.recovered);
+    drop(db);
+    let mut db = Store::open(&dir).unwrap();
+    assert!(!db.recovered);
+    let history = db.history(false).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].total(), 95 * MIN);
+    let b = db.snapshot(id(), None).unwrap();
+    let mut bytes = b.bytes().unwrap();
+    for _ in 0..2 {
+        db.restore(Backup::read(&bytes).unwrap()).unwrap();
+        assert_eq!(db.history(false).unwrap()[0].total(), 95 * MIN);
+    }
+    assert_eq!(
+        dir.read_dir()
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with("before-"))
+            .count(),
+        2
+    );
+    assert_eq!(db.history(true).unwrap().len(), 1);
+    bytes[4] = 0;
+    assert!(Backup::read(&bytes).is_err());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn repeated_and_overlapping_blocks() {
+    let mut p = plain();
+    for (start, end, days) in [(1380, 60, vec![6]), (30, 90, vec![0]), (90, 105, vec![0])] {
+        p.rules.push(Rule {
+            date: None,
+            id: id(),
+            name: String::new(),
+            enabled: true,
+            start,
+            end,
+            days,
+        })
+    }
+    assert!(!p.blocked(6, 1379));
+    assert!(p.blocked(6, 1380));
+    assert!((0..105).all(|m| p.blocked(0, m)));
+    assert!(!p.blocked(0, 105))
+}
+#[test]
+fn rule_cancels_live_break_and_resets_deadline() {
+    let p = Prefs {
+        interval: 1,
+        seconds: 120,
+        rules: vec![Rule {
+            date: None,
+            id: id(),
+            name: String::new(),
+            enabled: true,
+            start: 1432,
+            end: 1434,
+            days: vec![3],
+        }],
+        ..Prefs::default()
+    };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &p, MIN);
+    assert!(t.rest.is_some());
+    go(&mut t, &p, MIN);
+    assert!(t.blocked && !t.running && t.rest.is_none());
+    t.resume();
+    go(&mut t, &p, 2 * MIN);
+    assert!(t.running && !t.blocked && t.rest.is_none());
+    assert_eq!(t.current.as_ref().unwrap().total(), 3 * MIN);
+    go(&mut t, &p, MIN - 1);
+    assert!(t.rest.is_none());
+    go(&mut t, &p, 1);
+    assert!(t.rest.is_some())
+}
+#[test]
+fn no_break_on_exact_exception_boundary() {
+    let p = Prefs {
+        pomo: true,
+        work: 1,
+        interval: 1,
+        rules: vec![Rule {
+            date: None,
+            id: id(),
+            name: String::new(),
+            enabled: true,
+            start: 1431,
+            end: 1433,
+            days: vec![3],
+        }],
+        ..Prefs::default()
+    };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &p, MIN);
+    assert!(t.running && t.blocked && t.rest.is_none());
+    assert_eq!(t.cycles, 1)
+}
+#[test]
+fn suspend_missed_even_if_monotonic_is_normal() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &plain(), 3000);
+    let mut x = at(3200);
+    x.elapsed += 3600000;
+    t.advance(x, &plain(), false);
+    assert!(!t.running);
+    assert_eq!(t.current.unwrap().total(), 3000)
+}
+#[test]
+fn backwards_clock_does_not_move_history() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &plain(), 7000);
+    for ms in [8000, 9000] {
+        let mut x = at(ms);
+        x.wall -= Duration::days(1);
+        t.advance(x, &plain(), false)
+    }
+    let s = t.current.unwrap();
+    assert_eq!(s.total(), 9000);
+    assert_eq!(s.segments.len(), 2);
+    assert_eq!(s.segments[0].date, "2026-12-31");
+    assert_eq!(s.segments[1].date, "2026-12-30")
+}
+#[test]
+fn atomic_switch_and_disk_revision() {
+    let dir = std::env::temp_dir().join(format!("carbon-test-{}", id()));
+    let mut db = Store::open(&dir).unwrap();
+    let mut p = Profile::default();
+    for name in ["A", "B"] {
+        p.subjects.push(Subject {
+            id: id(),
+            name: name.into(),
+            ..Default::default()
+        })
+    }
+    let mut t = Timer::new(at(0));
+    t.start(p.subjects[0].id.clone());
+    go(&mut t, &plain(), 1000);
+    db.save(&t, None, Some(&p), None).unwrap();
+    let closed = t.stop(true);
+    t.start(p.subjects[1].id.clone());
+    db.rev -= 1;
+    assert!(db.save(&t, closed.as_ref(), None, None).is_err());
+    assert_eq!(db.history(true).unwrap().len(), 1);
+    assert!(db.history(false).unwrap().is_empty());
+    db.rev += 1;
+    db.save(&t, closed.as_ref(), None, None).unwrap();
+    assert_eq!(db.history(false).unwrap().len(), 1);
+    assert_eq!(db.history(true).unwrap().len(), 2);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn short_and_long_local_days() {
+    let hour = 60 * MIN;
+    for (start, after, hours) in [
+        ("2026-03-29T00:00:00+01:00", 7200, 23),
+        ("2026-10-25T00:00:00+02:00", 3600, 25),
+    ] {
+        let zero = DateTime::parse_from_rfc3339(start).unwrap();
+        let sample = |ms| {
+            let mut s = at(ms);
+            s.wall = zero + Duration::milliseconds(ms);
+            if ms >= (if hours == 23 { 2 } else { 3 }) * hour {
+                s.wall = s
+                    .wall
+                    .with_timezone(&chrono::FixedOffset::east_opt(after).unwrap());
+            }
+            s
+        };
+        let mut t = Timer::new(sample(0));
+        t.start(id());
+        let p = plain();
+        for ms in (10000..=hours * hour + 10000).step_by(10000) {
+            t.advance(sample(ms), &p, false);
+        }
+        let s = t.current.unwrap();
+        assert_eq!(s.total(), hours * hour + 10000);
+        assert_eq!(s.segments.len(), 3);
+        assert_eq!(s.segments[0].date, s.segments[1].date);
+        assert_ne!(s.segments[1].date, s.segments[2].date);
+        assert_eq!(s.segments[2].ms, 10000);
+        s.validate(&[s.subject.as_str()].into(), &mut Default::default())
+            .unwrap();
+    }
+}
+
+#[test]
+fn zone_change_keeps_previous_day() {
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    for ms in [1000, 2000] {
+        let mut x = at(ms);
+        x.zone = "east".into();
+        x.wall = x
+            .wall
+            .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+        t.advance(x, &plain(), false);
+    }
+    let s = t.current.unwrap();
+    assert_eq!(s.total(), 2000);
+    assert_eq!(s.segments[0].date, "2026-12-31");
+    assert_eq!(s.segments[1].date, "2027-01-01");
+    assert_eq!(s.segments[1].zone, "east");
+}
+#[test]
+fn synchronized_break_preserves_work_and_eye_duration() {
+    let p = Prefs {
+        pomo: true,
+        show_end: false,
+        ..Prefs::default()
+    };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, &p, 20 * MIN);
+    assert_eq!(t.eye_remaining(&p), 5 * MIN);
+    assert!(t.running && t.rest.is_none());
+    go(&mut t, &p, 5 * MIN);
+    let r = t.rest.as_ref().unwrap();
+    assert!(r.eye && r.pomo);
+    assert_eq!(r.hide_until - t.last.tick, 20000);
+    assert_eq!(r.until - t.last.tick, 5 * MIN);
+    assert_eq!(t.cycles, 1);
+    assert_eq!(t.current.unwrap().total(), 25 * MIN);
+}
+
+#[test]
+fn separate_eye_break_during_long_work_or_opt_out() {
+    for (work, sync_breaks) in [(50, true), (25, false)] {
+        let p = Prefs {
+            pomo: true,
+            work,
+            sync_breaks,
+            ..Prefs::default()
+        };
+        let mut t = Timer::new(at(0));
+        t.start(id());
+        go(&mut t, &p, 20 * MIN);
+        assert!(t.rest.as_ref().unwrap().eye && !t.rest.unwrap().pomo);
+        assert_eq!(t.work, 20 * MIN);
+        assert_eq!(t.cycles, 0);
+    }
+}
+
+#[test]
+fn legacy_prefs_and_full_opacity_range() {
+    let mut profile = Profile::default();
+    for opacity in [0, 1, 74, 100, 101] {
+        profile.prefs.opacity = opacity;
+        assert_eq!(profile.validate().is_ok(), opacity <= 100)
+    }
+    let old = serde_json::to_value(Prefs::default()).unwrap();
+    assert!(old.get("sync_breaks").is_none());
+    let prefs: Prefs = serde_json::from_value(old.clone()).unwrap();
+    assert!(prefs.sync_breaks);
+    assert_eq!(serde_json::to_value(prefs).unwrap(), old);
+}
+#[test]
+fn dated_intervals_do_not_repeat_and_span_new_year() {
+    let mut profile = Profile::default();
+    for (start, end) in [(600, 630), (1380, 90)] {
+        profile.prefs.rules.push(Rule {
+            id: id(),
+            date: Some(at(0).wall.date_naive()),
+            days: vec![],
+            enabled: true,
+            start,
+            end,
+            name: String::new(),
+        });
+    }
+    profile.validate().unwrap();
+    let p = &profile.prefs;
+    for (minutes, expected) in [
+        (-831, false),
+        (-830, true),
+        (-800, false),
+        (-50, true),
+        (99, true),
+        (100, false),
+        (7 * 1440, false),
+    ] {
+        assert_eq!(p.suppressed(at(minutes * MIN).wall), expected)
+    }
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go(&mut t, p, 30 * MIN);
+    assert!(t.running && t.blocked && t.rest.is_none());
+    profile.prefs.rules[0].days.push(2);
+    assert!(profile.validate().is_err());
+}

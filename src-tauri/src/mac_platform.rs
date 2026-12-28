@@ -1,0 +1,106 @@
+use crate::model::Sample;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst},
+};
+use tauri::{AppHandle, Manager};
+
+pub static MOVED: AtomicI64 = AtomicI64::new(0);
+pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
+pub static DISPLAY: AtomicBool = AtomicBool::new(false);
+pub static EXIT: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static KEY: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn cc_time(continuous: bool) -> i64;
+    fn cc_idle() -> i64;
+    fn cc_lang() -> bool;
+    fn cc_dark() -> bool;
+    fn cc_events();
+    fn cc_key(key: u8) -> bool;
+    fn cc_autostart(enabled: i32) -> bool;
+    fn cc_file(save: bool) -> *mut std::ffi::c_char;
+    fn free(p: *mut std::ffi::c_char);
+    fn cc_position(read: bool, place: *mut Placement);
+    fn cc_pass() -> bool;
+}
+pub fn tick() -> i64 {
+    unsafe { cc_time(false) }
+}
+pub fn sample() -> Sample {
+    unsafe {
+        Sample::local(
+            tick(),
+            cc_time(true),
+            cc_idle(),
+            LOCKED.load(SeqCst),
+            chrono::Local::now().format("%Z").to_string(),
+        )
+    }
+}
+#[no_mangle]
+pub extern "C" fn cc_event(event: i32) {
+    match event {
+        1 | 2 => {
+            LOCKED.store(event == 1, SeqCst);
+            INTERRUPT.store(true, SeqCst)
+        }
+        3 => DISPLAY.store(true, SeqCst),
+        4 => KEY.store(true, SeqCst),
+        _ => {}
+    }
+}
+pub fn subscribe(_: &AppHandle) {
+    unsafe { cc_events() }
+}
+pub fn hotkey(_: &str, key: &str) -> bool {
+    unsafe { cc_key(key.as_bytes()[0]) }
+}
+pub fn key_pressed() -> bool {
+    KEY.swap(false, SeqCst)
+}
+pub fn russian(lang: &str) -> bool {
+    lang == "ru" || lang == "auto" && unsafe { cc_lang() }
+}
+pub fn dark() -> bool {
+    unsafe { cc_dark() }
+}
+pub fn startup(set: Option<bool>) -> bool {
+    unsafe { cc_autostart(set.map(i32::from).unwrap_or(-1)) }
+}
+pub fn file(save: bool) -> Option<PathBuf> {
+    unsafe {
+        let p = cc_file(save);
+        if p.is_null() {
+            return None;
+        }
+        let path = std::ffi::CStr::from_ptr(p).to_str().ok().map(PathBuf::from);
+        free(p);
+        path
+    }
+}
+
+#[repr(C)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+pub struct Placement {
+    x: f64,
+    y: f64,
+}
+pub fn placement(_: &tauri::WebviewWindow) -> Option<Placement> {
+    let mut p = Placement::default();
+    unsafe { cc_position(true, &mut p) };
+    Some(p)
+}
+pub fn mini_pos(app: &AppHandle, point: Option<Placement>) {
+    if app.get_webview_window("mini").is_some() {
+        let mut p = point.unwrap_or(Placement {
+            x: f64::NAN,
+            y: 0.0,
+        });
+        unsafe { cc_position(false, &mut p) }
+    }
+}
+pub fn click_through(_: &tauri::WebviewWindow) -> Option<bool> {
+    Some(unsafe { cc_pass() })
+}
