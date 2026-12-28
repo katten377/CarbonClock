@@ -40,7 +40,7 @@ jobs:
           $proc = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait -WindowStyle Hidden
           if ($proc.ExitCode -or (Test-Path "$dir\CarbonClock.exe") -or (Test-Path $link)) {throw 'Uninstall failed'}
           if ((Get-Content "$data\test.txt") -ne 'preserve') {throw 'Profile lost'}
-          if (Get-ItemPropertyValue $key CarbonClock -ErrorAction SilentlyContinue) {throw 'Stale autostart'}
+          if ((Get-Item $key).GetValueNames() -contains 'CarbonClock') {throw 'Stale autostart'}
       - uses: actions/upload-artifact@v4
         with:
           name: CarbonClock-setup
