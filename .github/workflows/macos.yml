@@ -44,13 +44,15 @@ jobs:
           app=src-tauri/target/universal-apple-darwin/release/bundle/macos/CarbonClock.app
           binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           exe="$app/Contents/MacOS/$binary"
-          lipo -verify_arch arm64 x86_64 "$exe"
+          lipo "$exe" -archs
+          lipo "$exe" -verify_arch arm64 x86_64
           codesign --force --deep --sign - "$app"
           codesign --verify --strict --deep "$app"
           export TMPDIR="$(mktemp -d)/"
           "$exe" --qa --tray &
           pid=$!
           sleep 7
+          ls -la "$TMPDIR"
           kill -0 "$pid"
           test -s "${TMPDIR}CarbonClock-QA/clock.sqlite"
           kill "$pid"
