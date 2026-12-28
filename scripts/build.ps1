@@ -30,7 +30,8 @@ try {
     Copy-Item -LiteralPath $paths -Destination $out
     Copy-Item -Path docs/WebView2/*.txt -Destination "$out/docs/WebView2"
     Copy-Item -Path docs/*.png -Destination "$out/docs"
-    $paths += @('docs/WebView2/*.txt', 'docs/*.png', 'CarbonClock.exe')
+    Copy-Item docs/carbon-clock.svg -Destination "$out/docs"
+    $paths += @('docs/WebView2/*.txt', 'docs/*.png', 'docs/carbon-clock.svg', 'CarbonClock.exe')
     if ([Text.Encoding]::ASCII.GetString($bytes) -match 'WebView2Loader\.dll') {
         Copy-Item -LiteralPath (Join-Path $build 'WebView2Loader.dll') -Destination $out
         $paths += 'WebView2Loader.dll'

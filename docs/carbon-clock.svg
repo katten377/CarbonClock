@@ -1,0 +1,78 @@
+<svg viewBox="0 0 1280 480" width="1280" height="480" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CarbonClock — Focus timer, eye breaks and activity">
+<rect width="1280" height="480" rx="24" fill="#151619"/>
+<g font-family="Bahnschrift,Segoe UI,Arial,sans-serif">
+<g transform="translate(86 84)" fill="none" stroke="#f5e44c" stroke-linecap="round" stroke-width="4"><path d="M5 -18A19 19 0 1 0 18 6M0 -9V0L9 5M12 -12L18 -18"/></g>
+<text x="126" y="92" font-family="Consolas,monospace" font-size="20" letter-spacing="4" fill="#c2c6ca">DESKTOP TIMER</text>
+<text x="61" y="248" font-size="105" font-weight="600" letter-spacing="-5" fill="#f2f3f0">Carbon<tspan fill="#f5e44c">Clock</tspan></text>
+<text x="68" y="306" font-size="30" fill="#b6bbc3">Focus sessions, eye breaks and daily goals.</text>
+<path stroke="#393c41" d="M68 365H656"/>
+<text x="68" y="412" font-size="22" fill="#d8dade" letter-spacing="1">Windows <tspan fill="#8e949a"> / </tspan> macOS</text>
+<g transform="translate(1006 238)">
+<circle r="212" fill="#101113" stroke="#303338" stroke-width="2"/>
+<circle r="195" fill="#191b1e" stroke="#303338"/>
+<path d="M0 -195A195 195 0 0 1 137.89 137.89" stroke="#f5e44c" stroke-width="5" fill="none"/>
+<path transform="rotate(0)" d="M0 -150v23" stroke="#f5e44c" stroke-width="5"/>
+<path transform="rotate(6)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(12)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(18)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(24)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(30)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(36)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(42)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(48)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(54)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(60)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(66)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(72)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(78)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(84)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(90)" d="M0 -150v23" stroke="#f5e44c" stroke-width="5"/>
+<path transform="rotate(96)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(102)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(108)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(114)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(120)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(126)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(132)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(138)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(144)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(150)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(156)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(162)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(168)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(174)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(180)" d="M0 -150v23" stroke="#f5e44c" stroke-width="5"/>
+<path transform="rotate(186)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(192)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(198)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(204)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(210)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(216)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(222)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(228)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(234)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(240)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(246)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(252)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(258)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(264)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(270)" d="M0 -150v23" stroke="#f5e44c" stroke-width="5"/>
+<path transform="rotate(276)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(282)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(288)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(294)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(300)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(306)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(312)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(318)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(324)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(330)" d="M0 -150v23" stroke="#d8dade" stroke-width="5"/>
+<path transform="rotate(336)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(342)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(348)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path transform="rotate(354)" d="M0 -150v10" stroke="#55595d" stroke-width="2"/>
+<path d="M-70 -45L0 0L86 -69" stroke="#e2e5e8" stroke-width="13" stroke-linecap="round" fill="none"/>
+<path d="M-19 -23L104 126" stroke="#f5e44c" stroke-width="4"/>
+<circle r="10" fill="#f5e44c"/><circle r="4" fill="#101113"/>
+<text x="0" y="77" text-anchor="middle" font-family="Consolas,monospace" font-size="22" fill="#bcc3ca">25:00</text>
+</g></g></svg>
