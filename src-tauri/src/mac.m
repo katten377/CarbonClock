@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <time.h>
 #import <unistd.h>
 
@@ -82,7 +83,7 @@ char *cc_file(bool save) {
     __block char *path=NULL;
     onMain(^{
         NSSavePanel *panel=save?[NSSavePanel savePanel]:[NSOpenPanel openPanel];
-        panel.allowedFileTypes=@[@"json"];
+        panel.allowedContentTypes=@[UTTypeJSON];
         if(save)panel.nameFieldStringValue=@"CarbonClock.json";
         if([panel runModal]==NSModalResponseOK && [panel.URL.pathExtension.lowercaseString isEqual:@"json"])
             path=strdup(panel.URL.fileSystemRepresentation);

@@ -29,6 +29,7 @@ fn main() {
             "AppKit",
             "Carbon",
             "ServiceManagement",
+            "UniformTypeIdentifiers",
             "CoreGraphics",
             "Foundation",
         ] {

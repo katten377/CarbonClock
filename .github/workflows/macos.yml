@@ -37,7 +37,7 @@ jobs:
           key: universal-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
           restore-keys: universal-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
       - run: npm ci && npm test && npm run build
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --features custom-protocol
+      - run: cargo test --target "$(rustc -vV | awk '/^host:/ {print $2}')" --manifest-path src-tauri/Cargo.toml --locked --release --features custom-protocol
       - run: npm run tauri -- build --target universal-apple-darwin --bundles app
       - name: Verify both architectures and launch QA profile
         run: |
