@@ -38,6 +38,8 @@ for folder in sorted(registry.glob('*/*')):
     pkg = tomllib.loads((folder/'Cargo.toml').read_text(encoding='utf8'))['package']
     name, version = pkg['name'], pkg['version']
     extra = None
+    if pkg.get('repository', '').rstrip('/') == 'https://github.com/madsmtm/objc2':
+        extra = Path('docs/objc2-license.md')
     if name.startswith('webview2-com'):
         extra = Path('docs/WebView2/bindings-MIT.txt')
     if name in ('selectors', 'alloc-stdlib'):
@@ -54,7 +56,7 @@ for path, pkg in sorted(packages.items()):
 
 with Path('THIRD_PARTY.md').open('w', encoding='utf8', newline='\n') as out:
     print('# Third-party software\n', file=out)
-    print('Inventory of cached Windows build dependencies and npm production dependencies. '
+    print('Inventory of cached Windows and macOS build dependencies and npm production dependencies. '
           'Some packages are build tools only. See NOTICE.md for SQLite and Microsoft WebView2. '
           'Identical license texts are printed once.\n', file=out)
     print('| Package | Declared license | Text |\n|---|---|---|', file=out)
