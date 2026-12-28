@@ -27,13 +27,17 @@ CarbonClock считает время занятий и напоминает о�
 
 ## Запуск
 
+[**Скачать установщик Windows x64 (.exe)**](https://github.com/katten377/CarbonClock/releases/download/v1.0.0/CarbonClock-1.0.0-win-x64-setup.exe) · [**Скачать установщик macOS Universal (.pkg)**](https://github.com/katten377/CarbonClock/releases/download/v1.0.0/CarbonClock-1.0.0-macOS-universal.pkg)
+
+Перед установкой закройте CarbonClock через меню значка в трее или в строке меню. Установщики не подписаны сертификатами издателя. Можно также использовать ZIP-архивы.
+
 ### Windows 11 x64
 
-Распакуйте **весь** архив `CarbonClock-1.0.0-win-x64.zip` и запустите `CarbonClock.exe`. Оставьте `WebView2Loader.dll` рядом с программой. Требуется установленный [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Сборка Windows без цифровой подписи. Устанавливать Node.js или Rust для запуска не нужно.
+Установщик добавит CarbonClock в меню «Пуск» текущего пользователя. Для запуска без установки распакуйте **весь** архив `CarbonClock-1.0.0-win-x64.zip` и запустите `CarbonClock.exe`. Оставьте `WebView2Loader.dll` рядом с программой. Требуется установленный [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Сборка Windows без цифровой подписи. Устанавливать Node.js или Rust для запуска не нужно.
 
 ### macOS 13 и новее
 
-Архив Universal рассчитан на Apple Silicon и Intel. Распакуйте ZIP и переместите CarbonClock.app в папку «Программы». Сборка с локальной подписью без сертификата Developer ID и нотариального заверения Apple. macOS может ограничить запуск. Горячая клавиша использует Control и Option. Данные хранятся в `~/Library/Application Support/CarbonClock/`, токен Google хранится в Связке ключей. Доступность сборок и результаты проверки смотрите в [релизах](https://github.com/katten377/CarbonClock/releases).
+Установщик PKG для Apple Silicon и Intel помещает CarbonClock в «Программы». Для ручной установки распакуйте ZIP и переместите CarbonClock.app в папку «Программы». Сборка с локальной подписью без сертификата Developer ID и нотариального заверения Apple. macOS может ограничить запуск. Горячая клавиша использует Control и Option. Данные хранятся в `~/Library/Application Support/CarbonClock/`, токен Google хранится в Связке ключей. Доступность сборок и результаты проверки смотрите в [релизах](https://github.com/katten377/CarbonClock/releases).
 
 ### Первое занятие
 
