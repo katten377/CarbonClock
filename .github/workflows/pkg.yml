@@ -1,0 +1,44 @@
+name: macOS installer
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        type: choice
+        options: [macos-15-intel, macos-latest]
+        default: macos-15-intel
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ${{ inputs.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package and test the released app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip=CarbonClock-1.0.0-macOS-universal.zip
+          pkg=CarbonClock-1.0.0-macOS-universal.pkg
+          gh release download v1.0.0 -p "$zip"
+          echo "e893c984cf06c95acbc0bf12b08c50a1e637826f56ff69d18552ecaacfc83d6e  $zip" | shasum -a 256 -c -
+          ditto -x -k "$zip" extracted
+          app=extracted/CarbonClock.app
+          codesign --verify --strict --deep "$app"
+          productbuild --component "$app" /Applications --version 1.0.0 --identifier dev.katten377.carbonclock.installer "$pkg"
+          sudo installer -pkg "$pkg" -target /
+          installed=/Applications/CarbonClock.app
+          codesign --verify --strict --deep "$installed"
+          exe=Contents/MacOS/carbonclock
+          cmp "$app/$exe" "$installed/$exe"
+          lipo "$installed/$exe" -verify_arch arm64 x86_64
+          export TMPDIR="$(mktemp -d)/"
+          "$installed/$exe" --qa --tray &
+          pid=$!
+          sleep 7
+          kill -0 "$pid"
+          test -s "${TMPDIR}CarbonClock-QA/clock.sqlite"
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarbonClock-pkg
+          path: CarbonClock-1.0.0-macOS-universal.pkg
