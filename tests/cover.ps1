@@ -24,7 +24,7 @@ foreach($case in @('hidden','visible','escape','disconnect')){
  try {
   $deadline=[CoverTest]::Now()+$(if($case -eq 'escape'){6500}else{2700})
   $hide=if($case -eq 'visible'){0}else{$deadline}
-  $process.StandardInput.WriteLine((@{test=$true;ru=$true;dark=$true;until=$deadline;hide=$hide}|ConvertTo-Json -Compress))
+  $process.StandardInput.WriteLine((@{test=$true;ru=$true;dark=$true;eye=$true;until=$deadline;hide=$hide}|ConvertTo-Json -Compress))
   $h=[IntPtr]::Zero
   for($i=0;$i -lt 35 -and $h -eq [IntPtr]::Zero;$i++){
    Start-Sleep -Milliseconds 35
@@ -93,6 +93,9 @@ foreach($case in @('hidden','visible','escape','disconnect')){
   $left=$deadline-[CoverTest]::Now()
   if($case -eq 'hidden' -and $left -gt 100){throw 'Closed before deadline'}
   if($case -ne 'hidden' -and $left -lt 400){throw 'Manual close failed'}
+  if($case -eq "hidden" -and $process.ExitCode -ne 0){throw "Natural completion failed"}
+  if($case -eq "visible" -and $process.ExitCode -ne 3){throw "Manual completion code invalid"}
+  if($case -eq "disconnect" -and $process.ExitCode -ne 5){throw "Disconnect should be failure"}
   Write-Output "$case exit=$($process.ExitCode) remaining=$left"
  }finally{
   if(!$process.HasExited){$process.StandardInput.Close();[void]$process.WaitForExit(3500)}

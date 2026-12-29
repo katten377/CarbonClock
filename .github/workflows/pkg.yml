@@ -10,54 +10,6 @@ permissions:
   contents: read
 jobs:
   package:
-    runs-on: ${{ inputs.host }}
-    timeout-minutes: 45
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: s
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '64'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: |
-          rustup default stable
-          rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          npm ci && npm test && npm run check && npm run build
-      - run: cargo test --target "$(rustc -vV | awk '/^host:/ {print $2}')" --manifest-path src-tauri/Cargo.toml --locked --release --features custom-protocol
-      - run: npm run tauri -- build --target universal-apple-darwin --bundles app
-      - name: Package and test the current app
-        run: |
-          version=$(node -p "require('./package.json').version")
-          pkg="CarbonClock-$version-macOS-universal.pkg"
-          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/CarbonClock.app
-          mkdir -p "$app/Contents/Resources"
-          for notice in LICENSE NOTICE.md THIRD_PARTY.md; do
-            cp "$notice" "$app/Contents/Resources/$notice"
-            cmp "$notice" "$app/Contents/Resources/$notice"
-          done
-          codesign --force --deep --sign - "$app"
-          codesign --verify --strict --deep "$app"
-          productbuild --component "$app" /Applications --version "$version" --identifier dev.katten377.carbonclock.installer "$pkg"
-          sudo installer -pkg "$pkg" -target /
-          installed=/Applications/CarbonClock.app
-          codesign --verify --strict --deep "$installed"
-          exe=Contents/MacOS/carbonclock
-          cmp "$app/$exe" "$installed/$exe"
-          for notice in LICENSE NOTICE.md THIRD_PARTY.md; do
-            cmp "$notice" "$installed/Contents/Resources/$notice"
-          done
-          lipo "$installed/$exe" -verify_arch arm64 x86_64
-          export TMPDIR="$(mktemp -d)/"
-          "$installed/$exe" --qa --tray &
-          pid=$!
-          sleep 7
-          kill -0 "$pid"
-          test -s "${TMPDIR}CarbonClock-QA/clock.sqlite"
-          kill "$pid"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: CarbonClock-pkg
-          path: CarbonClock-*-macOS-universal.pkg
+    uses: ./.github/workflows/macos.yml
+    with:
+      host: ${{ inputs.host }}

@@ -62,13 +62,12 @@ test("reject bare typing, reserved/unsafe combinations, meta and AltGraph", () =
 });
 
 test("single modifier printable chords need explicit global warning", () => {
-  for (const chord of ["Ctrl+C", "Alt+7", "Ctrl+J"])
+  for (const chord of ["Ctrl+C", "Alt+7", "Ctrl+J", "Ctrl+PageDown", "Ctrl+Backspace", "Alt+Left", "Ctrl+Shift+T"])
     assert.equal(needsGlobalWarning(chord), true);
   for (const chord of [
     "Ctrl+Shift+F9",
     "Ctrl+Alt+M",
     "Shift+F2",
-    "Ctrl+PageDown",
   ])
     assert.equal(needsGlobalWarning(chord), false);
 });

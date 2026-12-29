@@ -50,11 +50,13 @@
     "copies",
   ];
   let draft: Rule | null = $state(null);
+  let editingSnapshot: string | null = null;
   type Slot = Pick<Rule, "start" | "end">;
   let slots = $state<Slot[]>([]);
   async function editor(r?: Rule) {
+    editingSnapshot = r ? JSON.stringify(r) : null;
     draft = r
-      ? { ...r }
+      ? { ...r, days: [...r.days] }
       : {
           id: crypto.randomUUID(),
           name: "",
@@ -77,6 +79,12 @@
     }));
     const next = p.rules.slice();
     const index = next.findIndex((r) => r.id === rule.id);
+    if (editingSnapshot !== null && (index < 0 || JSON.stringify(next[index]) !== editingSnapshot)) {
+      draft = null;
+      error.set("changed");
+      return;
+    }
+    if (editingSnapshot === null && index >= 0) { error.set("changed"); return; }
     next.splice(index < 0 ? next.length : index, index < 0 ? 0 : 1, ...entries);
     if ((await set("rules", next)) !== undefined) draft = null;
   }
@@ -292,7 +300,7 @@
           disabled={saving}
           onchange={async (e) => {
             const input = e.currentTarget;
-            if ((await cmd("mute")) === undefined && input.isConnected) input.checked = !p.muted;
+            if ((await set("muted", !input.checked)) === undefined && input.isConnected) input.checked = !p.muted;
           }}
         />
       </label>

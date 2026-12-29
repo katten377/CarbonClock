@@ -1,5 +1,5 @@
 #ifndef AppVer
-  #define AppVer "1.0.1"
+  #define AppVer "1.0.2"
 #endif
 #ifndef Payload
   #define Payload "..\out\CarbonClock-" + AppVer + "-win-x64"

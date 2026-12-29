@@ -52,10 +52,19 @@ try {
     }
 
     $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+    $manifestVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+    $lockVersion = & node -p "require('./package-lock.json').version"
+    if($LASTEXITCODE){throw "Could not read package-lock version"}
+    $cargoVersion = [regex]::Match((Get-Content src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if($version -notmatch '^\d+\.\d+\.\d+$' -or $manifestVersion -ne $version -or $lockVersion -ne $version -or $cargoVersion -ne $version) {
+        throw 'Package, lock, Tauri and Cargo versions differ'
+    }
     $name = "CarbonClock-$version-win-x64"
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'src-tauri/target' }
     $build = Join-Path $target 'release'
     $exe = Join-Path $build 'carbonclock.exe'
+    $exeInfo = Get-Item -LiteralPath $exe
+    if($exeInfo.VersionInfo.ProductVersion -ne $version -or $exeInfo.VersionInfo.FileVersion -ne $version) {throw 'Executable version differs from candidate'}
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
     $pe = [BitConverter]::ToInt32($bytes, 60)
     if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected x64 executable' }
@@ -69,10 +78,13 @@ try {
     New-Item -Type Directory -Path "$out/docs/WebView2" -Force | Out-Null
     Copy-Item -LiteralPath $exe -Destination "$out/CarbonClock.exe"
     Copy-Item -LiteralPath $paths -Destination $out
-    Copy-Item -Path docs/WebView2/*.txt -Destination "$out/docs/WebView2"
-    Copy-Item -Path docs/*.png -Destination "$out/docs"
-    Copy-Item docs/carbon-clock.svg -Destination "$out/docs"
-    $paths += @('docs/WebView2/*.txt', 'docs/*.png', 'docs/carbon-clock.svg', 'CarbonClock.exe')
+    $assets = @('docs/WebView2/LICENSE.txt','docs/WebView2/NOTICE.txt','docs/WebView2/bindings-MIT.txt','docs/appearance.png','docs/break-escape.png','docs/break-hidden.png','docs/break-visible.png','docs/carbon-clock.png','docs/carbon-clock.svg','docs/confirmation-dark.png','docs/confirmation-light.png','docs/english.png','docs/goals.png','docs/hotkey-editor.png','docs/hotkey-warning.png','docs/intervals.png','docs/light.png','docs/local-backups.png','docs/local-restore.png','docs/mini-000009.png','docs/mini-000010.png','docs/mini-005959.png','docs/mini-010000.png','docs/mini-095959.png','docs/mini-100000.png','docs/mini-1000000.png','docs/mini-995959.png','docs/mini-idle.png','docs/mini-menu.png','docs/mini-pass.png','docs/mini.png','docs/relative.png','docs/schedule.png','docs/settings.png','docs/single.png','docs/stats.png','docs/sync.png','docs/timer.png','docs/welcome.png')
+    foreach($asset in $assets) {
+        $item = Get-Item -LiteralPath $asset -ErrorAction Stop
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.PSIsContainer) { throw "Unexpected source link: $asset" }
+        Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $out $asset)
+    }
+    $paths += $assets + @('CarbonClock.exe')
     if ($embedded -match 'WebView2Loader\.dll') {
         Copy-Item -LiteralPath (Join-Path $build 'WebView2Loader.dll') -Destination $out
         $paths += 'WebView2Loader.dll'

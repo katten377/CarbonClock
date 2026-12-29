@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
+  import { invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     clock,
@@ -15,6 +16,7 @@
     type Session,
   } from "./lib";
   import Icon from "./Icon.svelte";
+  import { historyLoader } from "./history-loader";
   import { hotkeyLabel, miniHotkeyParts } from "./hotkey";
   import Timer from "./Timer.svelte";
   import Stats from "./Stats.svelte";
@@ -25,8 +27,13 @@
     cancelConfirmation,
     confirmation,
   } from "./confirmation";
-  let tab = $state(0),
-    loaded = -1;
+  let tab = $state(0);
+  let historyFailed = $state(false);
+  const loadHistory = historyLoader<Session>(
+    () => invoke("dispatch", { op: "history", data: null }).catch(() => { historyFailed = true; return undefined; }),
+    rows => { historyFailed = false; history.set(rows); }
+  );
+  let receivedClock = false;
   let period = $state("week");
   let filter = $state<string[] | null>(null);
   let section = $state("");
@@ -46,18 +53,12 @@
       filter = null;
     }
     clock.set(v);
-    if (!mini && loaded !== v.history) {
-      loaded = v.history;
-      cmd("history").then((xs) => {
-        if (loaded === v.history && Array.isArray(xs))
-          history.set(xs as Session[]);
-      });
-    }
+    if (!mini) loadHistory(v.history);
   }
   onMount(() => {
     if (mini) document.documentElement.classList.add("mini");
     const listeners = [
-      listen<View>("clock", (e) => apply(e.payload)),
+      listen<View>("clock", (e) => { receivedClock = true; apply(e.payload); }),
       listen<string>("command-error", (e) => {
         if (!mini) error.set(e.payload);
       }),
@@ -71,10 +72,10 @@
         }, 50);
       }),
     ];
-    Promise.all(listeners)
-      .then(() => cmd("get"))
-      .then((v) => apply(v as View));
-    return () => listeners.forEach((l) => l.then((f) => f()));
+    Promise.allSettled(listeners)
+      .then(results => { if(results.some(r => r.status === "rejected")) error.set("stopped"); return cmd("get"); })
+      .then((v) => { if (!receivedClock) apply(v as View); });
+    return () => listeners.forEach((l) => l.then((f) => f()).catch(() => {}));
   });
   let active = $derived(
     $clock?.profile.subjects.find(
@@ -97,7 +98,7 @@
     if (!$clock?.mini || $clock.through) menu = false;
   });
   let noticeCode = $derived(
-    $clock?.failed ? "disk" : $error || $clock?.notice || "",
+    $clock?.failed ? "disk" : $error || $clock?.notice || (historyFailed ? "historyLoad" : ""),
   );
   let isError = $derived(!["restored", "recovered"].includes(noticeCode));
   let message = $derived(
@@ -111,6 +112,9 @@
           "Сначала завершите занятие или отдых",
           "End your session or break first",
         ),
+        cover: $lang("Не удалось показать окно отдыха", "Could not show the break window"),
+        historyLoad: $lang("История пока недоступна. Повторяем чтение.", "History unavailable. Retrying."),
+        mini: $lang("Не удалось изменить управление мини-окном", "Could not change mini-window controls"),
         hotkey: $lang(
           "Сочетание занято или недоступно. Выберите другое",
           "Shortcut unavailable. Choose another combination",

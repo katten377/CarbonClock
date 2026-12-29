@@ -6,7 +6,7 @@ import {
   aggregate,
   combineAggregates,
   bounds,
-  monday,
+  monday, shift, validDay, date,
 } from "../src/stats.js";
 test("relative scale works from the first day", () => {
   assert.equal(intensity(0, quartiles([])), 0);
@@ -83,4 +83,15 @@ test("local backup confirmation uses correct Russian and English plurals", () =>
   assert.equal(countLabel(1,false,ru,en),"1 session");
   assert.equal(countLabel(0,false,ru,en),"0 sessions");
   assert.equal(countLabel(2,false,ru,en),"2 sessions");
+});
+
+test("four-digit dates, boundary days and strict validation", () => {
+  assert.equal(shift("0001-01-01", 1), "0001-01-02");
+  assert.equal(shift("0001-01-01", -1), "0001-01-01");
+  assert.equal(shift("9999-12-31", 1), "9999-12-31");
+  assert.equal(monday("0001-01-02"), "0001-01-01");
+  assert.deepEqual(bounds("0001-01-02","week"),["0001-01-01","0001-01-07"]);
+  for (const bad of ["0000-01-01","2026-02-31","10000-01-01","1-01-01"]) assert.equal(validDay(bad),false);
+  assert.equal(validDay("0001-01-01"),true);
+  assert.doesNotThrow(()=>new Intl.DateTimeFormat("en",{timeZone:"UTC"}).format(date("0001-01-01")));
 });

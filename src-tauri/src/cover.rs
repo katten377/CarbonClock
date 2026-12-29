@@ -25,6 +25,10 @@ pub struct Spec {
     pub dark: bool,
     pub ru: bool,
     pub test: bool,
+    #[serde(default)]
+    pub eye: bool,
+    #[serde(default)]
+    pub accent: u32,
 }
 pub struct Guard {
     pub id: String,
@@ -52,6 +56,7 @@ impl Guard {
                 || AssignProcessToJobObject(h, child.as_raw_handle()) == 0
             {
                 let _ = child.kill();
+                let _ = child.wait();
                 if !h.is_null() {
                     CloseHandle(h);
                 }
@@ -67,12 +72,24 @@ impl Guard {
         )?;
         Ok(guard)
     }
-    pub fn stopped_early(&mut self) -> bool {
-        self.child
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.success())
+    pub fn confirmed_complete(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Err(_) => return false,
+                Ok(None) if std::time::Instant::now() >= deadline => return false,
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    }
+    pub fn failed(&mut self) -> bool {
+        // Code 3 means the user or system interrupted the cover; do not
+        // mistake an intentional exit for failure to show it.
+        match self.child.try_wait() {
+            Ok(Some(status)) => !status.success() && status.code() != Some(3),
+            Ok(None) | Err(_) => true,
+        }
     }
     pub fn ping(&mut self) -> bool {
         self.child.try_wait().is_ok_and(|status| status.is_none())
@@ -175,10 +192,11 @@ unsafe fn paint(h: HWND) {
     };
     let secs = remaining();
     draw(
-        if spec.ru {
-            "Отдохни от экрана"
-        } else {
-            "Rest your eyes"
+        match (spec.eye, spec.ru) {
+            (true, true) => "Отдохни от экрана",
+            (true, false) => "Rest your eyes",
+            (false, true) => "Перерыв",
+            (false, false) => "Take a break",
         },
         -71,
         22,
@@ -221,7 +239,8 @@ unsafe fn paint(h: HWND) {
         FillRect(mem, &bar, track);
         DeleteObject(track);
         bar.right = bar.left + ((bar.right - bar.left) as i64 * held / HOLD_MS) as i32;
-        let fill = CreateSolidBrush(if spec.dark { 0x4ce4f5 } else { 0x1d5674 });
+        let rgb = if spec.accent == 0 { if spec.dark {0xf5e44c} else {0x74561d} } else { spec.accent };
+        let fill = CreateSolidBrush(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff));
         FillRect(mem, &bar, fill);
         DeleteObject(fill);
     }
@@ -248,6 +267,7 @@ unsafe fn paint(h: HWND) {
     DeleteObject(bitmap);
     DeleteDC(mem);
     EndPaint(h, &ps);
+    DRAW.store(tick(), SeqCst);
 }
 unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
@@ -305,8 +325,9 @@ pub fn run() -> Result<()> {
     let until = spec.until;
     let test = spec.test;
     let _ = SPEC.set(spec);
-    HEART.store(tick(), SeqCst);
-    DRAW.store(tick(), SeqCst);
+    let began = tick();
+    HEART.store(began, SeqCst);
+    DRAW.store(0, SeqCst);
     std::thread::spawn(|| {
         for line in std::io::stdin().lock().lines() {
             if !line.is_ok_and(|x| x == ".") {
@@ -314,15 +335,15 @@ pub fn run() -> Result<()> {
             }
             HEART.store(tick(), SeqCst)
         }
-        std::process::exit(0)
+        std::process::exit(5)
     });
     std::thread::spawn(move || loop {
         let now = tick();
-        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst) > 1800 {
-            std::process::exit(3)
+        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst).max(began) > 1800 {
+            std::process::exit(5)
         }
         if now >= until {
-            std::process::exit(0)
+            std::process::exit(if DRAW.load(SeqCst) > 0 { 0 } else { 5 })
         }
         std::thread::sleep(Duration::from_millis(25));
     });
@@ -405,9 +426,9 @@ pub fn run() -> Result<()> {
                 }
                 prev = current;
             }
-            DRAW.store(tick(), SeqCst);
             std::thread::sleep(Duration::from_millis(25))
         }
     }
+    ensure!(DRAW.load(SeqCst) > 0 && tick()-DRAW.load(SeqCst) <= 1800 && tick()-HEART.load(SeqCst) <= 1800, "cover health");
     Ok(())
 }

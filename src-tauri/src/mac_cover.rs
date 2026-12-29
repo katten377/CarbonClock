@@ -14,6 +14,10 @@ pub struct Spec {
     pub dark: bool,
     pub ru: bool,
     pub test: bool,
+    #[serde(default)]
+    pub eye: bool,
+    #[serde(default)]
+    pub accent: u32,
 }
 pub struct Guard {
     pub id: String,
@@ -41,12 +45,24 @@ impl Guard {
                 .as_mut()
                 .is_some_and(|p| p.write_all(b".\n").is_ok())
     }
-    pub fn stopped_early(&mut self) -> bool {
-        self.child
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.success())
+    pub fn confirmed_complete(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Err(_) => return false,
+                Ok(None) if std::time::Instant::now() >= deadline => return false,
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    }
+    pub fn failed(&mut self) -> bool {
+        // Code 3 means the user or system interrupted the cover; do not
+        // mistake an intentional exit for failure to show it.
+        match self.child.try_wait() {
+            Ok(Some(status)) => !status.success() && status.code() != Some(3),
+            Ok(None) | Err(_) => true,
+        }
     }
 }
 impl Drop for Guard {
@@ -62,7 +78,7 @@ pub extern "C" fn cc_painted() {
     DRAW.store(tick(), SeqCst)
 }
 extern "C" {
-    fn cc_break(end: i64, hide: i64, dark: bool, ru: bool, test: bool);
+    fn cc_break(end: i64, hide: i64, dark: bool, ru: bool, test: bool, eye: bool, accent: u32);
 }
 pub fn run() -> Result<()> {
     let mut line = String::new();
@@ -71,7 +87,7 @@ pub fn run() -> Result<()> {
     let now = tick();
     ensure!(spec.until > now && spec.until - now <= 7200000, "deadline");
     HEART.store(now, SeqCst);
-    cc_painted();
+    DRAW.store(0, SeqCst);
     std::thread::spawn(|| {
         for l in std::io::stdin().lock().lines() {
             if !l.is_ok_and(|l| l == ".") {
@@ -79,19 +95,20 @@ pub fn run() -> Result<()> {
             }
             HEART.store(tick(), SeqCst);
         }
-        std::process::exit(3);
+        std::process::exit(5);
     });
     let end = spec.until;
+    let began = now;
     std::thread::spawn(move || loop {
         let now = tick();
-        if now >= end {
-            std::process::exit(0)
+        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst).max(began) > 1800 {
+            std::process::exit(5)
         }
-        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst) > 1800 {
-            std::process::exit(3)
+        if now >= end {
+            std::process::exit(if DRAW.load(SeqCst) > 0 { 0 } else { 5 })
         }
         std::thread::sleep(Duration::from_millis(25));
     });
-    unsafe { cc_break(end, spec.hide, spec.dark, spec.ru, spec.test) }
-    Ok(())
+    unsafe { cc_break(end, spec.hide, spec.dark, spec.ru, spec.test, spec.eye, spec.accent) }
+    anyhow::bail!("cover ended early")
 }

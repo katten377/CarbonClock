@@ -5,7 +5,7 @@ export function effectiveHotkey(value: string) {
 }
 
 export function needsGlobalWarning(value: string) {
-  return /^(Ctrl|Alt)\+[A-Z0-9]$/.test(value);
+  return /^(Ctrl|Alt)\+(?!F(?:[1-9]|10|11)$)[^+]+$/.test(value) || /^(Ctrl\+Shift|Alt\+Shift)\+[A-Z0-9]$/.test(value);
 }
 
 export function hotkeyLabel(value: string) {

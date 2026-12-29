@@ -127,7 +127,7 @@
       );
       return;
     }
-    if ((await cmd("delete", { id, ver: v.ver })) !== undefined) modal?.close();
+    if ((await cmd("delete", { id, ver: v.ver, history: historyRevision })) !== undefined) modal?.close();
     else
       editorError = $lang(
         "Не удалось удалить историю. Повторите действие.",

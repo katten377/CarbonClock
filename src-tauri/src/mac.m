@@ -42,17 +42,17 @@ void cc_events(void) {
     for (NSWindow *w in NSApp.windows) if ([w.title hasPrefix:@"CarbonClock Mini"]) mini=w;
     NSNotificationCenter *nc=NSWorkspace.sharedWorkspace.notificationCenter;
     observe(nc, NSWorkspaceWillSleepNotification,1);
-    observe(nc, NSWorkspaceScreensDidSleepNotification,1);
-    observe(nc, NSWorkspaceSessionDidResignActiveNotification,1);
+    observe(nc, NSWorkspaceScreensDidSleepNotification,4);
+    observe(nc, NSWorkspaceSessionDidResignActiveNotification,6);
     observe(nc, NSWorkspaceDidWakeNotification,2);
-    observe(nc, NSWorkspaceScreensDidWakeNotification,2);
-    observe(nc, NSWorkspaceSessionDidBecomeActiveNotification,2);
+    observe(nc, NSWorkspaceScreensDidWakeNotification,5);
+    observe(nc, NSWorkspaceSessionDidBecomeActiveNotification,7);
     observe(NSNotificationCenter.defaultCenter,NSApplicationDidChangeScreenParametersNotification,3);
     observe(NSNotificationCenter.defaultCenter,NSSystemTimeZoneDidChangeNotification,3);
     observe(NSNotificationCenter.defaultCenter,NSSystemClockDidChangeNotification,3);
-    observe([NSDistributedNotificationCenter defaultCenter],@"AppleInterfaceThemeChangedNotification",3);
-    observe([NSDistributedNotificationCenter defaultCenter],@"com.apple.screenIsLocked",1);
-    observe([NSDistributedNotificationCenter defaultCenter],@"com.apple.screenIsUnlocked",2);
+    observe([NSDistributedNotificationCenter defaultCenter],@"AppleInterfaceThemeChangedNotification",10);
+    observe([NSDistributedNotificationCenter defaultCenter],@"com.apple.screenIsLocked",8);
+    observe([NSDistributedNotificationCenter defaultCenter],@"com.apple.screenIsUnlocked",9);
     EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
     InstallApplicationEventHandler(shortcut,1,&spec,NULL,NULL);
 }
@@ -112,13 +112,16 @@ bool cc_key_unregister(uint32_t identifier) {
     });
     return ok;
 }
-bool cc_autostart(int enable) {
-    @autoreleasepool {
+int cc_autostart(int enable) {
+    __block int result=-1;
+    onMain(^{
         SMAppService *service=SMAppService.mainAppService;
-        if(enable==1)[service registerAndReturnError:nil];
-        if(enable==0)[service unregisterAndReturnError:nil];
-        return service.status==SMAppServiceStatusEnabled;
-    }
+        if(enable==1 && service.status!=SMAppServiceStatusEnabled && ![service registerAndReturnError:nil])return;
+        if(enable==0 && service.status!=SMAppServiceStatusNotRegistered && ![service unregisterAndReturnError:nil])return;
+        if(service.status==SMAppServiceStatusEnabled)result=1;
+        else if(service.status==SMAppServiceStatusNotRegistered || service.status==SMAppServiceStatusNotFound)result=0;
+    });
+    return result;
 }
 char *cc_file(bool save) {
     __block char *path=NULL;
@@ -152,7 +155,8 @@ bool cc_pass(void) {
 }
 
 static int64_t deadline,hiddenUntil,held;
-static BOOL night,russian;
+static BOOL night,russian,eyeBreak;
+static uint32_t breakAccent;
 @interface CCWindow:NSWindow
 @end
 @implementation CCWindow
@@ -185,7 +189,7 @@ static BOOL night,russian;
 -(void)drawRect:(NSRect)rect {
     int64_t now=cc_time(false);
     unsigned seconds=(unsigned)(MAX(0,deadline-now+999)/1000);
-    [self text:russian?@"Отдохни от экрана":@"Rest your eyes" at:76 size:22];
+    [self text:eyeBreak?(russian?@"Отдохни от экрана":@"Rest your eyes"):(russian?@"Перерыв":@"Take a break") at:76 size:22];
     [self text:[NSString stringWithFormat:@"%02u:%02u",seconds/60,seconds%60] at:0 size:72];
     if(held){
         double progress=MIN(1,(now-held)/3000.);
@@ -193,18 +197,19 @@ static BOOL night,russian;
         NSRect bar=NSMakeRect(NSMidX(self.bounds)-110,NSMidY(self.bounds)-82,220,4);
         [NSColor.grayColor setFill];NSRectFill(bar);
         bar.size.width*=progress;
-        [(night?NSColor.yellowColor:NSColor.brownColor) setFill];NSRectFill(bar);
+        [[NSColor colorWithSRGBRed:((breakAccent>>16)&255)/255.0 green:((breakAccent>>8)&255)/255.0 blue:(breakAccent&255)/255.0 alpha:1] setFill];NSRectFill(bar);
     }else [self text:russian?@"Для выхода удерживайте Esc 3 с":@"Hold Esc for 3 seconds to exit" at:-60 size:14];
     if(now>=hiddenUntil){
         [[NSColor colorWithWhite:night?0.18:0.87 alpha:1]setFill];
         [[NSBezierPath bezierPathWithRoundedRect:self.button xRadius:6 yRadius:6]fill];
         [self text:russian?@"Закончить отдых":@"End break" at:-120 size:16];
     }
+    cc_painted();
 }
 @end
-void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test) {
+void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test,bool eye,uint32_t accent) {
     @autoreleasepool {
-        deadline=end;hiddenUntil=hide;night=dark;russian=ru;
+        deadline=end;hiddenUntil=hide;night=dark;russian=ru;eyeBreak=eye;breakAccent=accent?accent:(dark?0xf5e44c:0x74561d);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         NSMutableArray *windows=[NSMutableArray array];
@@ -219,7 +224,7 @@ void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test) {
             [w orderFrontRegardless];
             if(test)break;
         }
-        if(!windows.count)_exit(3);
+        if(!windows.count)_exit(5);
         if(!test){[NSApp activateIgnoringOtherApps:YES];[windows.firstObject makeKeyWindow];}
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n){_exit(3);}];
         [NSTimer scheduledTimerWithTimeInterval:0.04 repeats:YES block:^(NSTimer *timer){
@@ -229,7 +234,6 @@ void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test) {
             int64_t state=held?now:((end-now+999)/1000)*2+(now>=hide);
             if(state!=last)for(NSWindow *w in windows)[w.contentView setNeedsDisplay:YES];
             last=state;
-            cc_painted();
         }];
         [NSApp run];
     }

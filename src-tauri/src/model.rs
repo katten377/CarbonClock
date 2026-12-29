@@ -172,8 +172,11 @@ pub struct Profile {
     pub subjects: Vec<Subject>,
     pub prefs: Prefs,
 }
-fn valid_id(x: &str) -> bool {
+pub(crate) fn valid_id(x: &str) -> bool {
     Uuid::parse_str(x).is_ok()
+}
+pub(crate) fn valid_timestamp(ms: i64) -> bool {
+    DateTime::from_timestamp_millis(ms).is_some_and(|t| (1..=9999).contains(&t.year()))
 }
 impl Profile {
     pub fn validate(&self) -> Result<()> {
@@ -223,6 +226,7 @@ impl Profile {
                 valid_id(&r.id)
                     && ids.insert(&r.id)
                     && (r.date.is_some() == r.days.is_empty())
+                    && r.date.is_none_or(|d| (1..=9999).contains(&d.year()))
                     && r.days.iter().all(|d| *d < 7)
                     && r.start != r.end
                     && (0..1440).contains(&r.start)
@@ -320,8 +324,8 @@ impl Session {
             subjects.contains(self.subject.as_str())
                 && valid_id(&self.id)
                 && ids.insert(self.id.clone())
-                && DateTime::from_timestamp_millis(self.start).is_some()
-                && DateTime::from_timestamp_millis(self.end).is_some(),
+                && valid_timestamp(self.start)
+                && valid_timestamp(self.end),
             "invalid"
         );
         for s in &self.segments {
@@ -329,6 +333,8 @@ impl Session {
             let date = NaiveDate::parse_from_str(&s.date, "%Y-%m-%d")?;
             ensure!(
                 valid_id(&s.id)
+                    && (1..=9999).contains(&date.year())
+                    && s.date == date.format("%Y-%m-%d").to_string()
                     && ids.insert(s.id.clone())
                     && (1..=86400000).contains(&s.ms)
                     && s.end.checked_sub(s.start) == Some(s.ms)

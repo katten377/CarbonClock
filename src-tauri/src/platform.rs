@@ -7,7 +7,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::{
     Foundation::*,
-    Globalization::GetUserDefaultUILanguage,
+    Globalization::{GetUserDefaultUILanguage, CompareStringOrdinal},
     Graphics::Gdi::*,
     System::{
         Registry::*, RemoteDesktop::*, SystemInformation::GetTickCount64, Time::*,
@@ -20,9 +20,11 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 pub static MOVED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
+static DISCONNECTED: AtomicBool = AtomicBool::new(false);
 static SLEEP: AtomicBool = AtomicBool::new(false);
 pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY: AtomicBool = AtomicBool::new(false);
+pub static APPEARANCE: AtomicBool = AtomicBool::new(false);
 pub static EXIT: AtomicBool = AtomicBool::new(false);
 
 pub fn tick() -> i64 {
@@ -55,7 +57,7 @@ pub fn sample() -> Sample {
             tick(),
             GetTickCount64() as i64,
             idle,
-            LOCK.load(Ordering::SeqCst) || SLEEP.load(Ordering::SeqCst),
+            LOCK.load(Ordering::SeqCst) || DISCONNECTED.load(Ordering::SeqCst) || SLEEP.load(Ordering::SeqCst),
             zone,
         )
     }
@@ -64,12 +66,10 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
     match m {
         WM_WTSSESSION_CHANGE => {
             match w as u32 {
-                WTS_SESSION_LOCK | WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => {
-                    LOCK.store(true, Ordering::SeqCst)
-                }
-                WTS_SESSION_UNLOCK | WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => {
-                    LOCK.store(false, Ordering::SeqCst)
-                }
+                WTS_SESSION_LOCK => LOCK.store(true, Ordering::SeqCst),
+                WTS_SESSION_UNLOCK => LOCK.store(false, Ordering::SeqCst),
+                WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => DISCONNECTED.store(true, Ordering::SeqCst),
+                WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => DISCONNECTED.store(false, Ordering::SeqCst),
                 _ => {}
             }
             INTERRUPT.store(true, Ordering::SeqCst);
@@ -85,7 +85,8 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
             }
             _ => {}
         },
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMECHANGE => {
+        WM_SETTINGCHANGE => APPEARANCE.store(true, Ordering::SeqCst),
+        WM_DISPLAYCHANGE | WM_TIMECHANGE => {
             DISPLAY.store(true, Ordering::SeqCst)
         }
         WM_QUERYENDSESSION => {
@@ -178,49 +179,46 @@ pub fn file(save: bool) -> Option<PathBuf> {
             .then_some(path)
     }
 }
-pub fn startup(set: Option<bool>) -> bool {
+pub fn startup(set: Option<bool>) -> Result<bool, ()> {
     unsafe {
         let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let label = wide("CarbonClock");
+        let exe = std::env::current_exe().map_err(|_| ())?;
+        let expected = wide(&format!(r#""{}" --tray"#, exe.display()));
         let mut h = null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | if set.is_some() { KEY_SET_VALUE } else { 0 },
-            &mut h,
-        ) != 0
-        {
-            return false;
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0,
+            KEY_QUERY_VALUE | if set.is_some() { KEY_SET_VALUE } else { 0 }, &mut h);
+        if status != ERROR_SUCCESS {
+            return if status == ERROR_FILE_NOT_FOUND && set != Some(true) { Ok(false) } else { Err(()) };
         }
-        if let Some(enabled) = set {
-            if enabled {
-                let path = wide(&format!(
-                    "\"{}\" --tray",
-                    std::env::current_exe().unwrap().display()
-                ));
-                RegSetValueExW(
-                    h,
-                    label.as_ptr(),
-                    0,
-                    REG_SZ,
-                    path.as_ptr().cast(),
-                    (path.len() * 2) as _,
-                );
-            } else {
-                RegDeleteValueW(h, label.as_ptr());
+        let result = (|| {
+            if let Some(enabled) = set {
+                let status = if enabled {
+                    RegSetValueExW(h, label.as_ptr(), 0, REG_SZ, expected.as_ptr().cast(), (expected.len()*2) as u32)
+                } else { RegDeleteValueW(h, label.as_ptr()) };
+                if status != ERROR_SUCCESS && !(status == ERROR_FILE_NOT_FOUND && !enabled) { return Err(()); }
             }
-        }
-        let value = RegQueryValueExW(
-            h,
-            label.as_ptr(),
-            null(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        ) == 0;
+            let mut kind = 0;
+            let mut len = 0;
+            let status = RegQueryValueExW(h, label.as_ptr(), null(), &mut kind, null_mut(), &mut len);
+            if status == ERROR_FILE_NOT_FOUND { return if set == Some(true) { Err(()) } else { Ok(false) }; }
+            if status != ERROR_SUCCESS || set == Some(false) { return Err(()); }
+            if kind != REG_SZ || len%2 != 0 || len > 65536 { return Err(()); }
+            let mut value = vec![0u16; len as usize/2];
+            if RegQueryValueExW(h,label.as_ptr(),null(),&mut kind,value.as_mut_ptr().cast(),&mut len) != ERROR_SUCCESS { return Err(()); }
+            value.truncate(len as usize/2);
+            let actual = String::from_utf16(&value).map_err(|_| ())?;
+            let actual = actual.trim_end_matches('\0');
+            let expected = String::from_utf16_lossy(&expected);
+            let expected = expected.trim_end_matches('\0');
+            let a = wide(actual);
+            let b = wide(expected);
+            let enabled = actual.ends_with(" --tray") &&
+                CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) == 2;
+            if !enabled { Err(()) } else { Ok(true) }
+        })();
         RegCloseKey(h);
-        value
+        result
     }
 }
 pub fn dark() -> bool {

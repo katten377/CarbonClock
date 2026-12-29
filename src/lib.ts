@@ -123,7 +123,7 @@ export const duration = (ms: number) => {
 export const countdown = (ms: number) =>
   duration(Math.max(0, Math.ceil(ms / 1000) * 1000)).replace(/^00:/, "");
 export const localDay = (d = new Date()) =>
-  [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
+  [String(d.getFullYear()).padStart(4, "0"), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
 export const sum = (s: Session | null) =>
   s?.segments.reduce((a, x) => a + x.ms, 0) ?? 0;
 export const hhmm = (m: number) => pad(Math.floor(m / 60)) + ":" + pad(m % 60);

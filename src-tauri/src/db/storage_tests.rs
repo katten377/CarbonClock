@@ -202,3 +202,36 @@ fn storage_benchmark() {
         );
     }
 }
+
+#[test]
+fn rejects_checksum_valid_corrupt_backup_metadata_and_dates() {
+    let b = fixture(1);
+    let mut invalid = b.clone();
+    invalid.uuid = "not-a-uuid".into();
+    assert!(Backup::read(&invalid.bytes().unwrap()).is_err());
+    invalid = b.clone();
+    invalid.created = i64::MAX;
+    assert!(Backup::read(&invalid.bytes().unwrap()).is_err());
+    invalid = b.clone();
+    invalid.revision = -1;
+    assert!(Backup::read(&invalid.bytes().unwrap()).is_err());
+    invalid = b.clone();
+    invalid.sessions[0].segments[0].date = "2018-1-1".into();
+    assert!(Backup::read(&invalid.bytes().unwrap()).is_err());
+}
+
+#[test]
+fn rejects_corrupt_history_metadata_without_deleting_the_database() {
+    let dir = std::env::temp_dir().join(format!("storage-corrupt-history-{}", id()));
+    let mut db = Store::open(&dir).unwrap();
+    let b = fixture(1);
+    db.restore(b).unwrap();
+    db.conn.execute("UPDATE sessions SET start=start+1", []).unwrap();
+    assert!(db.history(true).is_err());
+    drop(db);
+    assert!(Store::open(&dir).is_err());
+    let conn = Connection::open(dir.join("clock.sqlite")).unwrap();
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM sessions", [], |r|r.get::<_,i64>(0)).unwrap(),1);
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
+}

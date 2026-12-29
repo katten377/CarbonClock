@@ -24,7 +24,7 @@ use tauri::{
     AppHandle, Emitter, Manager, WindowEvent,
 };
 
-fn call(app: &AppHandle, op: String, data: Value) -> Result<Value, String> {
+fn request(app: &AppHandle, op: String, data: Payload) -> Result<Reply, String> {
     let (tx, rx) = mpsc::channel();
     app.state::<Bus>()
         .send(Request {
@@ -34,6 +34,12 @@ fn call(app: &AppHandle, op: String, data: Value) -> Result<Value, String> {
         })
         .map_err(|_| "stopped")?;
     rx.recv().map_err(|_| "stopped")?
+}
+fn call(app: &AppHandle, op: String, data: Value) -> Result<Value, String> {
+    match request(app, op, Payload::Json(data))? {
+        Reply::Json(v) => Ok(v),
+        _ => Err("invalid".into()),
+    }
 }
 #[tauri::command]
 async fn dispatch(
@@ -57,11 +63,10 @@ async fn dispatch(
             let Some(path) = platform::file(true) else {
                 return Ok(Value::Null);
             };
-            let mut export = call(&app, op, data)?;
-            let durable_only = export["durableOnly"] == true;
-            let b: db::Backup =
-                serde_json::from_value(export["backup"].take()).map_err(|_| "invalid")?;
-            b.write_file(&path).map_err(|e| {
+            let Reply::Export { backup, durable_only } = request(&app, op, Payload::Json(data))? else {
+                return Err("invalid".into());
+            };
+            backup.write_file(&path).map_err(|e| {
                 if matches!(e.to_string().as_str(), "invalid" | "size") {
                     "invalid"
                 } else {
@@ -75,11 +80,10 @@ async fn dispatch(
                 return Ok(Value::Null);
             };
             let b = db::Backup::read_file(&path).map_err(|_| "invalid")?;
-            return call(
-                &app,
-                "preview".into(),
-                serde_json::to_value(b).map_err(|_| "invalid")?,
-            );
+            return match request(&app, "preview".into(), Payload::Import(Box::new(b)))? {
+                Reply::Json(value) => Ok(value),
+                _ => Err("invalid".into()),
+            };
         }
         if op == "preview" {
             return Err("invalid".into());
@@ -99,8 +103,7 @@ async fn dispatch(
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--cover") {
-        let _ = cover::run();
-        return;
+        std::process::exit(if cover::run().is_ok() { 0 } else { 5 });
     }
     let qa = std::env::args().any(|s| s == "--qa");
     let dir = if qa {
@@ -169,7 +172,17 @@ fn main() {
             }
             Ok(())
         })
-        .run(context);
+        .build(context);
+    if let Ok(app) = result {
+        app.run(|handle, event| {
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                if handle.state::<Bus>().send(Request { op: "exit".into(), data: Payload::Json(Value::Null), reply: None }).is_ok() {
+                    api.prevent_exit();
+                }
+            }
+        });
+        return;
+    }
     if let Err(e) = result {
         #[cfg(target_os = "macos")]
         eprintln!("CarbonClock: {e}");
@@ -182,5 +195,6 @@ fn main() {
                 16,
             );
         }
+        std::process::exit(1);
     }
 }

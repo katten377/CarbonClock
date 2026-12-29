@@ -18,3 +18,4 @@ credentials*.json
 *.pem
 *.pfx
 __pycache__/
+native-target/

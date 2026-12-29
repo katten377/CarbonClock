@@ -3,6 +3,11 @@ on:
   push:
     paths-ignore: ["docs/**", "*.md"]
   pull_request:
+  workflow_call:
+    inputs:
+      host:
+        type: string
+        default: macos-latest
   workflow_dispatch:
     inputs:
       host:
@@ -20,15 +25,13 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: s
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '64'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          # Rebuild the exact already-published application, not the
-          # packaging-only follow-up workflow commit.
-          ref: 3d813d0b1e429dd739f0bc3bdbfe62665ff0ac79
-      - name: Verify published application source
+          persist-credentials: false
+      - name: Verify checked-out candidate
         run: |
-          test "$(git rev-parse HEAD)" = "3d813d0b1e429dd739f0bc3bdbfe62665ff0ac79"
-          test "$(git rev-parse 'HEAD^{tree}')" = "54b3d519f23778b274497e4bdbb90bb82f5ead2b"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse 'HEAD^{tree}'
       - uses: actions/setup-node@v4
         with:
           node-version: 24

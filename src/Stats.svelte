@@ -10,6 +10,8 @@
     bounds,
     date,
     monday,
+    minDay,
+    validDay,
   } from "./stats.js";
   import Icon from "./Icon.svelte";
   let initial = localDay(),
@@ -26,7 +28,12 @@
     picker: HTMLDetailsElement;
   function calendar(a: string, b: string) {
     const out: string[] = [];
-    for (let d = a; d <= b && out.length < 3700; d = shift(d, 1)) out.push(d);
+    for (let d = a; d <= b && out.length < 3700;) {
+      out.push(d);
+      const next = shift(d, 1);
+      if (next <= d) break;
+      d = next;
+    }
     return out;
   }
   function toggle(id: string, on: boolean) {
@@ -36,7 +43,7 @@
     filter = [...choice];
   }
   function dateValue(input: HTMLInputElement, previous: string) {
-    if (input.validity.valid && input.value) {
+    if (input.validity.valid && validDay(input.value)) {
       if ($error === "invalidValue") error.set("");
       return input.value;
     }
@@ -92,15 +99,17 @@
       day: "numeric",
       month: "short",
       year: "numeric",
+      timeZone: "UTC",
     }),
   );
-  let first = $derived(monday(start.slice(0, 4) + "-01-01"));
+  let fullFirst = $derived(monday(start.slice(0, 4) + "-01-01"));
   let last = $derived(
     period === "week" && end.slice(0, 4) !== start.slice(0, 4)
       ? end
       : end.slice(0, 4) + "-12-31",
   );
-  let selected = $derived(detail || (period === "range" ? start : day));
+  let first = $derived(fullFirst < shift(last, -3692) ? monday(shift(last, -3692)) : fullFirst);
+  let selected = $derived(detail || (period === "range" ? (start < first ? first : start) : day));
   let caption = $derived(
     (
       {
@@ -187,6 +196,7 @@
         <button
           class="icon plain"
           aria-label={$lang("Назад", "Previous")}
+          disabled={start <= minDay}
           onclick={() => move(-1)}
         >
           <Icon name="back" />
@@ -195,6 +205,7 @@
           type="date"
           required
           aria-label={$lang("Дата", "Date")}
+          min={minDay}
           max={today}
           value={day}
           onchange={(e) => {
@@ -224,6 +235,7 @@
         required
         aria-label={$lang("С", "From")}
         value={from}
+        min={minDay}
         max={to}
         onchange={(e) => {
           const value = dateValue(e.currentTarget, from);
@@ -260,12 +272,15 @@
         : " — " + pretty.format(date(end))}
     </span>
   </div>
+  {#if first !== fullFirst}
+    <p class="muted">{$lang("График показывает последние 10 лет выбранного периода. Итог учитывает весь диапазон.", "The chart shows the last 10 years of the selected period. Totals include the full range.")}</p>
+  {/if}
   <div class="graph">
     <div class="days">
       {#each [0, 1, 2, 3, 4, 5, 6] as i}<small>
           {i % 2 === 0
             ? date(shift(first, i)).toLocaleDateString(locale, {
-                weekday: "short",
+                weekday: "short", timeZone: "UTC",
               })
             : ""}
         </small>{/each}
@@ -302,7 +317,7 @@
           }}
         >
           {#if i % 7 === 0 && d.slice(-2) <= "07" && i + 21 < cells.length}<small>
-              {date(d).toLocaleDateString(locale, { month: "short" })}
+              {date(d).toLocaleDateString(locale, { month: "short", timeZone: "UTC" })}
             </small>{/if}
         </button>
       {/each}

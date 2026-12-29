@@ -200,6 +200,7 @@ impl Backup {
         let e: Envelope = serde_json::from_slice(data)?;
         let b = e.data;
         ensure!(b.schema == 1 && hash(&b)? == e.sha256, "checksum");
+        ensure!(valid_id(&b.uuid) && valid_timestamp(b.created) && b.revision >= 0, "invalid");
         b.profile.validate()?;
         let subjects = b.profile.subjects.iter().map(|s| s.id.as_str()).collect();
         let mut ids = HashSet::new();
@@ -264,6 +265,24 @@ fn write_session(c: &Connection, s: &Session, active: bool, running: bool) -> Re
     )?;
     Ok(changed != 0)
 }
+fn validate_history(conn: &Connection, profile: &Profile, all: bool, collect: bool) -> Result<Vec<Session>> {
+    let subjects = profile.subjects.iter().map(|s| s.id.as_str()).collect();
+    let mut ids = HashSet::new();
+    let mut sessions = Vec::new();
+    let mut stmt = conn.prepare("SELECT id,subject,start,body,active,running FROM sessions WHERE active=0 OR ? ORDER BY start DESC,id")?;
+    let mut rows = stmt.query([all])?;
+    while let Some(row) = rows.next()? {
+        let session: Session = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let active: i64 = row.get(4)?;
+        let running: i64 = row.get(5)?;
+        ensure!(row.get::<_, String>(0)? == session.id && row.get::<_, String>(1)? == session.subject &&
+            row.get::<_, i64>(2)? == session.start && (0..=1).contains(&active) &&
+            (0..=active).contains(&running), "invalid history");
+        session.validate(&subjects, &mut ids)?;
+        if collect { sessions.push(session); }
+    }
+    Ok(sessions)
+}
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -303,6 +322,8 @@ impl Store {
             serde_json::from_str(&body)?
         };
         profile.validate()?;
+        ensure!(rev >= 0 && rev < i64::MAX, "revision");
+        validate_history(&conn, &profile, true, false)?;
         let tx = conn.transaction()?;
         let old: Option<String> = tx
             .query_row("SELECT body FROM sessions WHERE active=1", [], |r| r.get(0))
@@ -331,6 +352,7 @@ impl Store {
         profile: Option<&Profile>,
         delete: Option<&str>,
     ) -> Result<()> {
+        let next = self.rev.checked_add(1).context("revision")?;
         let tx = self.conn.transaction()?;
         let mut changed = false;
         if let Some(s) = closed {
@@ -367,22 +389,18 @@ impl Store {
             let actual: i64 =
                 self.conn
                     .query_row("SELECT rev FROM profile WHERE id=1", [], |r| r.get(0))?;
-            if actual != self.rev + 1 {
+            if actual != next {
                 return Err(error.into());
             }
         }
-        self.rev += 1;
+        self.rev = next;
         if let Some(p) = profile {
             self.profile = p.clone()
         }
         Ok(())
     }
     pub fn history(&self, all: bool) -> Result<Vec<Session>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT body FROM sessions WHERE active=0 OR ? ORDER BY start DESC,id")?;
-        let rows = stmt.query_map([all], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        validate_history(&self.conn, &self.profile, all, true)
     }
     pub fn snapshot(&self, device: String, parent: Option<String>) -> Result<Backup> {
         Ok(Backup {
@@ -422,7 +440,10 @@ impl Store {
             write_session(&tx, s, false, false)?;
         }
         verify(&tx)?;
-        tx.commit()?;
+        if let Err(error) = tx.commit() {
+            let actual: i64 = self.conn.query_row("SELECT rev FROM profile WHERE id=1", [], |r| r.get(0))?;
+            if actual != next { return Err(error.into()); }
+        }
         self.rev = next;
         self.profile = b.profile;
         Ok(())

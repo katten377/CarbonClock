@@ -12,16 +12,24 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
+pub enum Payload {
+    Json(Value),
+    Import(Box<Backup>),
+}
+pub enum Reply {
+    Json(Value),
+    Export { backup: Box<Backup>, durable_only: bool },
+}
 pub struct Request {
     pub op: String,
-    pub data: Value,
-    pub reply: Option<mpsc::Sender<Result<Value, String>>>,
+    pub data: Payload,
+    pub reply: Option<mpsc::Sender<Result<Reply, String>>>,
 }
 pub type Bus = mpsc::Sender<Request>;
 pub fn send(app: &AppHandle, op: &str) {
     let _ = app.state::<Bus>().send(Request {
         op: op.into(),
-        data: Value::Null,
+        data: Payload::Json(Value::Null),
         reply: None,
     });
 }
@@ -74,6 +82,11 @@ fn tray_tip(t: &Timer, p: &Prefs, ru: bool, failed: bool) -> String {
             "Scheduled exception"
         }
         .into();
+    }
+    if !p.muted && p.pomo && t.running && (!p.eyes || p.work * MIN - t.work <= t.eye_remaining(p)) {
+        let minutes = ((p.work * MIN - t.work).max(0) + MIN - 1) / MIN;
+        return if ru { format!("Помодоро — перерыв через {minutes} мин") }
+            else { format!("Pomodoro — break in {minutes} min") };
     }
     if p.muted || !p.eyes {
         return if ru {
@@ -155,7 +168,8 @@ impl Runtime {
         let saved = now.tick;
         let mut t = Timer::new(now);
         t.blocked = db.profile.prefs.suppressed(t.last.wall);
-        let notice = if db.recovered { "recovered" } else { "" }.to_string();
+        let startup_state = if qa { Ok(false) } else { os::startup(None) };
+        let notice = if db.recovered { "recovered" } else if startup_state.is_err() { "startup" } else { "" }.to_string();
         Self {
             db,
             dir,
@@ -170,7 +184,7 @@ impl Runtime {
             error: false,
             notice,
             pending: None,
-            startup: !qa && os::startup(None),
+            startup: startup_state.unwrap_or(false),
             dark: os::dark(),
             key: String::new(),
             capture_hotkey_until: 0,
@@ -304,10 +318,11 @@ impl Runtime {
                     | "force"
                     | "get"
                     | "history"
-                    | "export"
-                    | "end"
+                    | "through"
                     | "mini"
                     | "reset"
+                    | "export"
+                    | "end"
                     | "ack"
                     | "open"
                     | "cancelImport"
@@ -378,6 +393,7 @@ impl Runtime {
                 self.replace(value)?
             }
             "delete" => {
+                ensure!(d["history"].as_u64() == Some(self.history), "stale");
                 ensure!(
                     profile
                         .subjects
@@ -392,7 +408,10 @@ impl Runtime {
                 profile.prefs.muted = !profile.prefs.muted;
                 self.replace(profile)?
             }
-            "through" => self.through = self.mini && !self.through,
+            "through" => {
+                if self.mini && !self.through { ensure!(self.qa || !self.key.is_empty(), "hotkey"); }
+                self.through = self.mini && !self.through;
+            }
             "mini" => {
                 self.mini = !self.mini;
                 self.through = false;
@@ -420,7 +439,7 @@ impl Runtime {
             }
             "startup" => {
                 let v = d["enabled"] == true;
-                ensure!(!self.qa && os::startup(Some(v)) == v, "startup");
+                ensure!(!self.qa && os::startup(Some(v)) == Ok(v), "startup");
                 self.startup = v
             }
             "ack" => self.notice.clear(),
@@ -430,25 +449,6 @@ impl Runtime {
                 } else {
                     0
                 };
-            }
-            "export" => {
-                let durable_only = self.error;
-                if !durable_only && self.t.current.is_some() {
-                    self.save(None, None, None)
-                        .map_err(|_| anyhow::anyhow!("disk"))?;
-                }
-                return Ok(json!({
-                    "backup": self.db.snapshot(String::new(), None)?,
-                    "durableOnly": durable_only
-                }));
-            }
-            "preview" => {
-                let backup: Backup = serde_json::from_value(d)?;
-                let pending = PendingImport::new(backup, self.db.rev);
-                let backup = pending.backup();
-                let meta = json!({"date":backup.created,"count":backup.sessions.len(),"subjects":backup.profile.subjects.len(),"token":pending.token()});
-                self.pending = Some(pending);
-                return Ok(meta);
             }
             "restore" => {
                 ensure!(self.t.current.is_none() && self.t.rest.is_none(), "busy");
@@ -508,6 +508,27 @@ impl Runtime {
         }
         Ok(Value::Null)
     }
+    fn request(&mut self, app: &AppHandle, op: &str, data: Payload) -> Result<Reply> {
+        match (op, data) {
+            ("export", Payload::Json(_)) => {
+                let durable_only = self.error;
+                if !durable_only && self.t.current.is_some() {
+                    self.save(None, None, None).map_err(|_| anyhow::anyhow!("disk"))?;
+                }
+                Ok(Reply::Export { backup: Box::new(self.db.snapshot(String::new(), None)?), durable_only })
+            }
+            ("preview", Payload::Import(backup)) => {
+                ensure!(!self.error, "disk");
+                let pending = PendingImport::new(*backup, self.db.rev);
+                let backup = pending.backup();
+                let meta = json!({"date":backup.created,"count":backup.sessions.len(),"subjects":backup.profile.subjects.len(),"token":pending.token()});
+                self.pending = Some(pending);
+                Ok(Reply::Json(meta))
+            }
+            ("preview", _) | (_, Payload::Import(_)) => anyhow::bail!("invalid"),
+            (_, Payload::Json(value)) => self.command(app, op, value).map(Reply::Json),
+        }
+    }
     fn advance(&mut self, app: &AppHandle, op: &str) {
         let prev = self.t.version;
         let mut s = os::sample();
@@ -518,6 +539,7 @@ impl Runtime {
             }
             s.asleep = true;
         }
+        if os::APPEARANCE.swap(false, SeqCst) { self.dark = os::dark(); }
         if os::DISPLAY.swap(false, SeqCst) {
             self.t.cancel();
             self.dark = os::dark();
@@ -541,8 +563,9 @@ impl Runtime {
             s.asleep = true
         }
         if self.t.rest.as_ref().is_some_and(|r| now >= r.until)
-            && self.guard.as_mut().is_some_and(|g| g.stopped_early())
+            && !self.guard.as_mut().is_some_and(Guard::confirmed_complete)
         {
+            if self.guard.as_mut().is_none_or(Guard::failed) { self.notice = "cover".into(); }
             self.t.cancel()
         }
         self.t
@@ -577,10 +600,17 @@ impl Runtime {
                 },
                 ru: os::russian(&p.lang),
                 test: self.qa,
+                eye: r.eye,
+                accent: match (if p.theme == "system" { self.dark } else { p.theme == "dark" }, p.accent.as_str()) {
+                    (true,"mist") => 0xb89ae7, (true,"steel") => 0x8dbce9, (true,"brick") => 0xf0a08d, (true,"mint") => 0x9ad5cc,
+                    (false,"mist") => 0x644e7a, (false,"steel") => 0x315c7e, (false,"brick") => 0x8d3f37, (false,"mint") => 0x28665e,
+                    (true,_) => 0xf5e44c, (false,_) => 0x74561d,
+                },
             };
             self.guard = Guard::start(r.id.clone(), spec).ok()
         }
         if !self.guard.as_mut().is_some_and(Guard::ping) {
+            if self.guard.as_mut().is_none_or(Guard::failed) { self.notice = "cover".into(); }
             self.t.cancel();
             self.guard = None;
             let _ = self.save(None, None, None);
@@ -624,7 +654,8 @@ impl Runtime {
             }
             if os::EXIT.load(SeqCst) {
                 self.guard = None;
-                let _ = self.save(None, None, None);
+                let closed = self.t.stop(false);
+                let _ = self.save(closed.as_ref(), None, None);
                 app.exit(0);
                 break;
             }
@@ -643,7 +674,7 @@ impl Runtime {
             }
             let changed = req.is_some() || keypress;
             if let Some(req) = req {
-                let result = self.command(&app, &req.op, req.data).map_err(|e| {
+                let result = self.request(&app, &req.op, req.data).map_err(|e| {
                     match e.to_string().as_str() {
                         "busy" | "stale" | "startup" | "hotkey" | "disk" => e.to_string(),
                         _ => "invalid".into(),
@@ -658,17 +689,16 @@ impl Runtime {
             let ru = os::russian(&p.lang);
             let showing = self.mini && self.t.rest.is_none();
             if visible != showing {
-                if showing {
-                    let _ = mini.show();
-                } else {
-                    let _ = mini.hide();
-                }
-                visible = showing;
+                let result = if showing { mini.show() } else { mini.hide() };
+                if result.is_ok() { visible = showing; }
             }
             if visible && os::click_through(&mini) != Some(self.through) {
-                let _ = mini.set_ignore_cursor_events(self.through);
+                if mini.set_ignore_cursor_events(self.through).is_err() {
+                    self.through = os::click_through(&mini).unwrap_or(false);
+                    self.notice = "mini".into();
+                }
             }
-            let paused = self.error || self.t.rest.is_some() || scheduled_pause(&self.t, p);
+            let paused = self.error || self.notice == "cover" || self.t.rest.is_some() || scheduled_pause(&self.t, p);
             let end_available = rest_end_available(&self.t);
             let menu = (ru, paused, p.eyes, p.muted, end_available, self.mini);
             if Some(menu) != old_menu {
@@ -676,12 +706,11 @@ impl Runtime {
                 old_menu = Some(menu)
             }
             if changed || previous != self.t.version || self.t.last.tick - last_emit >= 1000 {
-                let tip = tray_tip(&self.t, p, ru, self.error);
+                let tip = if self.notice == "cover" && !self.error { if ru { "Сбой окна отдыха — откройте CarbonClock".into() } else { "Break window failed — open CarbonClock".into() } } else { tray_tip(&self.t, p, ru, self.error) };
                 if tip != old_tip {
                     if let Some(tray) = app.tray_by_id("clock") {
-                        let _ = tray.set_tooltip(Some(&tip));
+                        if tray.set_tooltip(Some(&tip)).is_ok() { old_tip = tip; }
                     }
-                    old_tip = tip;
                 }
                 if changed
                     || previous != self.t.version

@@ -8,8 +8,9 @@ use tauri::{AppHandle, Manager};
 pub static MOVED: AtomicI64 = AtomicI64::new(0);
 pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY: AtomicBool = AtomicBool::new(false);
+pub static APPEARANCE: AtomicBool = AtomicBool::new(false);
 pub static EXIT: AtomicBool = AtomicBool::new(false);
-static LOCKED: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicI32 = AtomicI32::new(0);
 static KEY: AtomicI32 = AtomicI32::new(0);
 
 extern "C" {
@@ -20,7 +21,7 @@ extern "C" {
     fn cc_events();
     fn cc_key_register(modifiers: u8, key: u8, id: u32) -> bool;
     fn cc_key_unregister(id: u32) -> bool;
-    fn cc_autostart(enabled: i32) -> bool;
+    fn cc_autostart(enabled: i32) -> i32;
     fn cc_file(save: bool) -> *mut std::ffi::c_char;
     fn free(p: *mut std::ffi::c_char);
     fn cc_position(read: bool, place: *mut Placement);
@@ -35,7 +36,7 @@ pub fn sample() -> Sample {
             tick(),
             cc_time(true),
             cc_idle(),
-            LOCKED.load(SeqCst),
+            LOCKED.load(SeqCst) != 0,
             chrono::Local::now().format("%Z").to_string(),
         )
     }
@@ -43,11 +44,13 @@ pub fn sample() -> Sample {
 #[no_mangle]
 pub extern "C" fn cc_event(event: i32) {
     match event {
-        1 | 2 => {
-            LOCKED.store(event == 1, SeqCst);
-            INTERRUPT.store(true, SeqCst)
+        1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 => {
+            let (bit, set) = match event { 1|2 => (1,event==1), 4|5 => (2,event==4), 6|7 => (4,event==6), _ => (8,event==8) };
+            let old = if set { LOCKED.fetch_or(bit, SeqCst) } else { LOCKED.fetch_and(!bit, SeqCst) };
+            if (old & bit != 0) != set { INTERRUPT.store(true, SeqCst); }
         }
         3 => DISPLAY.store(true, SeqCst),
+        10 => APPEARANCE.store(true, SeqCst),
         _ => {}
     }
 }
@@ -74,8 +77,8 @@ pub fn russian(lang: &str) -> bool {
 pub fn dark() -> bool {
     unsafe { cc_dark() }
 }
-pub fn startup(set: Option<bool>) -> bool {
-    unsafe { cc_autostart(set.map(i32::from).unwrap_or(-1)) }
+pub fn startup(set: Option<bool>) -> Result<bool, ()> {
+    match unsafe { cc_autostart(set.map(i32::from).unwrap_or(-1)) } { 0 => Ok(false), 1 => Ok(true), _ => Err(()) }
 }
 pub fn file(save: bool) -> Option<PathBuf> {
     unsafe {

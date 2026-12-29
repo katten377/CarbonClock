@@ -1,11 +1,22 @@
-import { localDay } from "./lib.ts";
-export const date = (d) => new Date(d + "T12:00:00");
-export function shift(d, n) {
-  let x = date(d);
-  x.setDate(x.getDate() + n);
-  return localDay(x);
+export const minDay = "0001-01-01", maxDay = "9999-12-31";
+// Civil dates are independent of DST and historical local offset transitions.
+export const date = (d) => new Date(d + "T12:00:00Z");
+export function validDay(d) {
+  const x = date(d);
+  return typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+    d >= minDay && d <= maxDay && Number.isFinite(+x) && x.toISOString().slice(0, 10) === d;
 }
-export const monday = (d) => shift(d, -(date(d).getDay() + 6) % 7);
+function civil(x) {
+  if (x.getUTCFullYear() < 1) return minDay;
+  if (x.getUTCFullYear() > 9999) return maxDay;
+  return x.toISOString().slice(0, 10);
+}
+export function shift(d, n) {
+  const x = date(d);
+  x.setUTCDate(x.getUTCDate() + n);
+  return civil(x);
+}
+export const monday = (d) => shift(d, -(date(d).getUTCDay() + 6) % 7);
 export function bounds(d, period, start, end) {
   const year = d.slice(0, 4);
   if (period === "range") return start > end ? [end, start] : [start, end];
@@ -13,8 +24,8 @@ export function bounds(d, period, start, end) {
   if (period === "year") return [year + "-01-01", year + "-12-31"];
   if (period === "month") {
     const x = date(d);
-    x.setMonth(x.getMonth() + 1, 0);
-    return [d.slice(0, 8) + "01", localDay(x)];
+    x.setUTCMonth(x.getUTCMonth() + 1, 0);
+    return [d.slice(0, 8) + "01", civil(x)];
   }
   return [d, d];
 }
@@ -44,9 +55,10 @@ export function aggregate(sessions, filter, from, to, day) {
         subject: s.subject,
         ms,
         recovered: s.recovered,
-        time: new Date(first.start + 1000 * first.offset)
-          .toISOString()
-          .slice(11, 16),
+        time: (() => {
+          const t = new Date(first.start + 1000 * first.offset);
+          return [t.getUTCHours(), t.getUTCMinutes()].map(n => String(n).padStart(2, "0")).join(":");
+        })(),
       });
   }
   return { rows, days, detail, total };
