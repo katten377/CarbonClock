@@ -21,6 +21,14 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '64'
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Rebuild the exact already-published application, not the
+          # packaging-only follow-up workflow commit.
+          ref: 3d813d0b1e429dd739f0bc3bdbfe62665ff0ac79
+      - name: Verify published application source
+        run: |
+          test "$(git rev-parse HEAD)" = "3d813d0b1e429dd739f0bc3bdbfe62665ff0ac79"
+          test "$(git rev-parse 'HEAD^{tree}')" = "54b3d519f23778b274497e4bdbb90bb82f5ead2b"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -75,9 +83,49 @@ jobs:
           done
           codesign --verify --strict --deep "$verify/CarbonClock.app"
           cmp "$exe" "$verify/CarbonClock.app/Contents/MacOS/$binary"
-          productbuild --component "$app" /Applications --version "$version" --identifier dev.katten377.carbonclock.installer "$pkg"
+          # A default relocatable productbuild component can upgrade the
+          # already-launched build copy instead of installing /Applications.
+          # Make the destination explicit and the only app non-relocatable.
+          work=$(mktemp -d)
+          stage="$work/payload"
+          mkdir -p "$stage/Applications"
+          ditto "$app" "$stage/Applications/CarbonClock.app"
+          codesign --verify --strict --deep "$stage/Applications/CarbonClock.app"
+          components="$work/components.plist"
+          pkgbuild --analyze --root "$stage" "$components"
+          python3 - "$components" "$work/requirements.plist" <<'PY'
+          import pathlib, plistlib, sys
+          path, requirements = sys.argv[1:]
+          with open(path, "rb") as f:
+              bundles = plistlib.load(f)
+          matches = [b for b in bundles if pathlib.PurePosixPath(b.get("RootRelativeBundlePath", "")).as_posix() == "Applications/CarbonClock.app"]
+          assert len(matches) == len(bundles) == 1, "Expected exactly one CarbonClock application component"
+          matches[0]["BundleIsRelocatable"] = False
+          with open(path, "wb") as f:
+              plistlib.dump(bundles, f)
+          with open(requirements, "wb") as f:
+              plistlib.dump({"os": ["13.0"], "arch": ["x86_64", "arm64"]}, f)
+          PY
+          test "$(/usr/libexec/PlistBuddy -c 'Print :0:BundleIsRelocatable' "$components")" = false
+          plutil -lint "$components" "$work/requirements.plist"
+          component="$work/CarbonClock-component.pkg"
+          receipt=dev.katten377.carbonclock.installer.component
+          pkgbuild --root "$stage" --component-plist "$components" --identifier "$receipt" --version "$version" --install-location / "$component"
+          productbuild --synthesize --product "$work/requirements.plist" --package "$component" "$work/distribution.xml"
+          productbuild --distribution "$work/distribution.xml" --package-path "$work" --identifier dev.katten377.carbonclock.installer --version "$version" "$pkg"
+          pkgutil --expand "$pkg" "$work/expanded"
+          pkgutil --payload-files "$component" > "$work/payload-files.txt"
+          for entry in "Contents/MacOS/$binary" "Contents/Resources/LICENSE" "Contents/Resources/NOTICE.md" "Contents/Resources/THIRD_PARTY.md"; do
+            grep -Fx "Applications/CarbonClock.app/$entry" "$work/payload-files.txt" || grep -Fx "./Applications/CarbonClock.app/$entry" "$work/payload-files.txt"
+          done
+          # Do not silently accept a relocated receipt or substitute the build copy.
+          test ! -e /Applications/CarbonClock.app
           sudo installer -pkg "$pkg" -target /
           installed=/Applications/CarbonClock.app
+          test -d "$installed"
+          pkgutil --pkg-info "$receipt" | tee "$work/receipt.txt"
+          grep -Fx "version: $version" "$work/receipt.txt"
+          grep -Fx "location: /" "$work/receipt.txt"
           codesign --verify --strict --deep "$installed"
           cmp "$exe" "$installed/Contents/MacOS/$binary"
           for notice in LICENSE NOTICE.md THIRD_PARTY.md; do
@@ -92,11 +140,14 @@ jobs:
           test -s "$TMPDIR/CarbonClock-QA/clock.sqlite"
           kill "$pid"
           wait "$pid" || true
-          shasum -a 256 "$zip" "$pkg"
+          shasum -a 256 "$zip" "$pkg" | tee CarbonClock-macOS-SHA256SUMS.txt
+          printf 'application_source=%s\napplication_tree=%s\npackaging_workflow=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_SHA" | tee CarbonClock-macOS-build.txt
       - uses: actions/upload-artifact@v4
         with:
           name: CarbonClock-macOS
           path: |
             CarbonClock-*-macOS-universal.zip
             CarbonClock-*-macOS-universal.pkg
+            CarbonClock-macOS-SHA256SUMS.txt
+            CarbonClock-macOS-build.txt
           if-no-files-found: error
