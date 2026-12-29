@@ -128,7 +128,9 @@ jobs:
           test -d "$installed"
           pkgutil --pkg-info "$receipt" | tee "$work/receipt.txt"
           grep -Fx "version: $version" "$work/receipt.txt"
-          grep -Fx "location: /" "$work/receipt.txt"
+          grep -Fx "volume: /" "$work/receipt.txt"
+          # pkgutil reports the root installation location as empty on macOS 26.
+          grep -Ex "location: ?/?" "$work/receipt.txt"
           codesign --verify --strict --deep "$installed"
           cmp "$exe" "$installed/Contents/MacOS/$binary"
           for notice in LICENSE NOTICE.md THIRD_PARTY.md; do
