@@ -453,3 +453,205 @@ fn dated_intervals_do_not_repeat_and_span_new_year() {
     profile.prefs.rules[0].days.push(2);
     assert!(profile.validate().is_err());
 }
+
+#[test]
+fn audit_local_import_consent_is_bound_to_preview_and_revision() {
+    let dir = std::env::temp_dir().join(format!("carbon-audit-local-{}", id()));
+    let mut db = Store::open(&dir).unwrap();
+    let timer = Timer::new(at(0));
+    let original = db.snapshot(id(), None).unwrap();
+    let first = PendingImport::new(original.clone(), db.rev);
+    let second = PendingImport::new(original, db.rev);
+    assert!(first.validate(first.token(), db.rev).is_ok());
+    assert!(!second.matches_token(first.token()));
+    assert!(second.validate(first.token(), db.rev).is_err());
+    assert!(second.validate("", db.rev).is_err());
+    let mut local = db.profile.clone();
+    local.subjects.push(Subject {
+        id: id(),
+        name: "New local work".into(),
+        ..Default::default()
+    });
+    db.save(&timer, None, Some(&local), None).unwrap();
+    assert!(first.validate(first.token(), db.rev).is_err());
+    assert!(second.validate(second.token(), db.rev).is_err());
+    let fresh = PendingImport::new(db.snapshot(id(), None).unwrap(), db.rev);
+    assert_eq!(fresh.backup().profile.subjects[0].name, "New local work");
+    assert!(fresh.validate(fresh.token(), db.rev).is_ok());
+    let snapshot = fresh.into_backup();
+    assert_eq!(snapshot.profile.subjects[0].name, "New local work");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn go_idle(t: &mut Timer, p: &Prefs, d: i64, last_input: i64) {
+    let target = t.last.tick + d;
+    while t.last.tick < target {
+        let mut sample = at(target.min(t.last.tick + 1000));
+        sample.idle = sample.tick - last_input;
+        t.advance(sample, p, false);
+    }
+}
+
+#[test]
+fn audit_pomodoro_deadline_during_passive_reading() {
+    let p = Prefs {
+        pomo: true,
+        work: 2,
+        short: 1,
+        long: 3,
+        cycles: 2,
+        ..plain()
+    };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    assert_eq!(t.current.as_ref().unwrap().total(), 2 * MIN);
+    assert_eq!(t.cycles, 1);
+    let rest = t
+        .rest
+        .as_ref()
+        .expect("running Pomodoro must not silently skip its due rest during passive reading");
+    assert!(rest.pomo && !rest.eye && !rest.long);
+    assert_eq!(rest.until, 3 * MIN);
+    assert!(!t.running);
+    go_idle(&mut t, &p, MIN, 0);
+    assert!(t.rest.is_none() && !t.running);
+    assert_eq!(t.current.as_ref().unwrap().total(), 2 * MIN);
+    t.resume();
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    let rest = t
+        .rest
+        .as_ref()
+        .expect("second passive-reading interval must enter long break");
+    assert!(rest.pomo && rest.long && !rest.eye);
+    assert_eq!(rest.until - t.last.tick, 3 * MIN);
+    assert_eq!(t.current.as_ref().unwrap().total(), 4 * MIN);
+}
+
+#[test]
+fn audit_eye_idle_still_suppressed_even_with_pomodoro() {
+    let p = Prefs {
+        pomo: true,
+        work: 2,
+        interval: 1,
+        seconds: 20,
+        show_end: false,
+        ..Prefs::default()
+    };
+    let mut t = Timer::new(at(0));
+    // Input inactivity must not cause an eye-only cover with no active timer.
+    go_idle(&mut t, &p, 3 * MIN, 0);
+    assert!(t.rest.is_none());
+    assert_eq!(t.eye, 0);
+    t.start(id());
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    let rest = t
+        .rest
+        .as_ref()
+        .expect("Pomodoro remains independent of eye-idle policy");
+    assert!(rest.pomo && !rest.eye);
+    assert_eq!(rest.hide_until, 0);
+}
+
+#[test]
+fn audit_idle_pomodoro_exact_manual_pause_still_has_no_cover() {
+    let p = Prefs {
+        pomo: true,
+        work: 2,
+        ..plain()
+    };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, 2 * MIN - 1000, 0);
+    let mut sample = at(2 * MIN);
+    sample.idle = 2 * MIN;
+    t.advance(sample, &p, true);
+    t.pause();
+    assert!(t.rest.is_none());
+    assert!(!t.running);
+    assert_eq!(t.current.as_ref().unwrap().total(), 2 * MIN);
+}
+
+#[test]
+fn audit_idle_pomodoro_schedule_exception_still_suppresses_break() {
+    let mut p = Prefs {
+        pomo: true,
+        work: 1,
+        ..plain()
+    };
+    p.rules.push(Rule {
+        id: id(),
+        name: "lecture".into(),
+        days: vec![3],
+        date: None,
+        start: 1430,
+        end: 1439,
+        enabled: true,
+    });
+    let mut t = Timer::new(at(0));
+    t.blocked = p.suppressed(t.last.wall);
+    t.start(id());
+    go_idle(&mut t, &p, 3 * MIN, 0);
+    assert!(t.rest.is_none() && t.running && t.blocked);
+    assert_eq!(t.cycles, 0);
+    assert_eq!(t.current.as_ref().unwrap().total(), 3 * MIN);
+}
+
+#[test]
+fn hotkey_parser_preserves_legacy_and_requires_safe_canonical_chords() {
+    assert_eq!(Hotkey::parse("M"), Hotkey::parse("Ctrl+Alt+M"));
+    assert_eq!(Hotkey::parse("Z"), Hotkey::parse("Ctrl+Alt+Z"));
+    let ids = [
+        "Ctrl+M",
+        "Alt+M",
+        "Ctrl+Alt+M",
+        "Ctrl+Shift+M",
+        "Alt+Shift+M",
+        "Ctrl+Alt+Shift+M",
+        "Shift+F9",
+        "Ctrl+PageDown",
+        "Ctrl+Alt+Shift+Up",
+        "Alt+Shift+7",
+        "Ctrl+Delete",
+        "Alt+Enter",
+    ]
+    .map(|s| Hotkey::parse(s).unwrap().registration_id());
+    assert_eq!(
+        ids.iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        ids.len()
+    );
+    for bad in [
+        "",
+        "m",
+        "7",
+        "F12",
+        "Ctrl",
+        "Ctrl+Ctrl+M",
+        "Alt+Ctrl+M",
+        "Shift+K",
+        "Shift+F",
+        "Ctrl+F12",
+        "Ctrl+Alt+Delete",
+        "Alt+F4",
+        "Ctrl+Alt+Space",
+        "Ctrl+Escape",
+        "Alt+Tab",
+        "Win+M",
+        "Ctrl+Shift+M+N",
+        "Ctrl++M",
+    ] {
+        assert!(Hotkey::parse(bad).is_none(), "{bad}");
+        let mut profile = Profile::default();
+        profile.prefs.hotkey = bad.to_owned();
+        assert!(profile.validate().is_err(), "{bad}");
+    }
+    let mut profile = Profile::default();
+    profile.prefs.hotkey = "Ctrl+Alt+Shift+F11".into();
+    profile.validate().unwrap();
+    let raw = serde_json::to_string(&Profile::default()).unwrap();
+    assert!(raw.contains("\"hotkey\":\"M\""));
+}

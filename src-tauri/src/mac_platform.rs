@@ -1,7 +1,7 @@
-use crate::model::Sample;
+use crate::model::{Hotkey, Sample};
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering::SeqCst},
 };
 use tauri::{AppHandle, Manager};
 
@@ -10,7 +10,7 @@ pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY: AtomicBool = AtomicBool::new(false);
 pub static EXIT: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
-static KEY: AtomicBool = AtomicBool::new(false);
+static KEY: AtomicI32 = AtomicI32::new(0);
 
 extern "C" {
     fn cc_time(continuous: bool) -> i64;
@@ -18,7 +18,8 @@ extern "C" {
     fn cc_lang() -> bool;
     fn cc_dark() -> bool;
     fn cc_events();
-    fn cc_key(key: u8) -> bool;
+    fn cc_key_register(modifiers: u8, key: u8, id: u32) -> bool;
+    fn cc_key_unregister(id: u32) -> bool;
     fn cc_autostart(enabled: i32) -> bool;
     fn cc_file(save: bool) -> *mut std::ffi::c_char;
     fn free(p: *mut std::ffi::c_char);
@@ -47,18 +48,25 @@ pub extern "C" fn cc_event(event: i32) {
             INTERRUPT.store(true, SeqCst)
         }
         3 => DISPLAY.store(true, SeqCst),
-        4 => KEY.store(true, SeqCst),
         _ => {}
     }
 }
 pub fn subscribe(_: &AppHandle) {
     unsafe { cc_events() }
 }
-pub fn hotkey(_: &str, key: &str) -> bool {
-    unsafe { cc_key(key.as_bytes()[0]) }
+#[no_mangle]
+pub extern "C" fn cc_hotkey(id: i32) {
+    KEY.store(id, SeqCst);
 }
-pub fn key_pressed() -> bool {
-    KEY.swap(false, SeqCst)
+pub fn register_hotkey(key: Hotkey) -> bool {
+    unsafe { cc_key_register(key.modifiers, key.key, key.registration_id() as u32) }
+}
+pub fn unregister_hotkey(key: Hotkey) -> bool {
+    unsafe { cc_key_unregister(key.registration_id() as u32) }
+}
+pub fn key_pressed(key: Option<Hotkey>) -> bool {
+    let id = KEY.swap(0, SeqCst);
+    key.is_some_and(|k| k.registration_id() == id)
 }
 pub fn russian(lang: &str) -> bool {
     lang == "ru" || lang == "auto" && unsafe { cc_lang() }

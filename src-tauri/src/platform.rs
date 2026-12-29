@@ -1,4 +1,4 @@
-use crate::model::Sample;
+use crate::model::{Hotkey, Sample};
 use std::{
     path::PathBuf,
     ptr::{null, null_mut},
@@ -104,33 +104,41 @@ pub fn subscribe(app: &AppHandle) {
         WTSRegisterSessionNotification(h, 0);
     }
 }
-pub fn hotkey(old: &str, new: &str) -> bool {
-    if old == new {
-        return true;
-    }
-    let h = null_mut();
+pub fn register_hotkey(key: Hotkey) -> bool {
+    let mods = (if key.modifiers & Hotkey::CTRL != 0 {
+        MOD_CONTROL
+    } else {
+        0
+    }) | (if key.modifiers & Hotkey::ALT != 0 {
+        MOD_ALT
+    } else {
+        0
+    }) | (if key.modifiers & Hotkey::SHIFT != 0 {
+        MOD_SHIFT
+    } else {
+        0
+    });
     unsafe {
-        let key = new.as_bytes()[0];
-        if RegisterHotKey(
-            h,
-            1000 + key as i32,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            key as u32,
-        ) == 0
-        {
-            return false;
-        }
-        if !old.is_empty() {
-            UnregisterHotKey(h, 1000 + old.as_bytes()[0] as i32);
-        }
-        true
+        RegisterHotKey(
+            null_mut(),
+            key.registration_id(),
+            mods | MOD_NOREPEAT,
+            key.key as u32,
+        ) != 0
     }
 }
-pub fn key_pressed() -> bool {
+pub fn unregister_hotkey(key: Hotkey) -> bool {
+    unsafe { UnregisterHotKey(null_mut(), key.registration_id()) != 0 }
+}
+pub fn key_pressed(key: Option<Hotkey>) -> bool {
+    let mut matched = false;
     unsafe {
         let mut msg = MSG::default();
-        PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0
+        while PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 {
+            matched |= key.is_some_and(|k| k.registration_id() as usize == msg.wParam);
+        }
     }
+    matched
 }
 pub fn file(save: bool) -> Option<PathBuf> {
     unsafe {

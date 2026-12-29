@@ -1,5 +1,39 @@
 param([switch]$PackageOnly)
 $ErrorActionPreference = 'Stop'
+# PackageOnly must never silently ship old WebView assets from an earlier build.
+function Assert-FrontendProvenance([string]$Root, [IO.FileInfo]$Exe, [string]$Embedded) {
+    $index = Get-Item -LiteralPath (Join-Path $Root 'dist/index.html')
+    $inputs = @(Get-ChildItem -LiteralPath (Join-Path $Root 'src') -Recurse -File)
+    foreach ($name in @('index.html','package.json','package-lock.json','tsconfig.json','vite.config.ts')) {
+        $inputs += Get-Item -LiteralPath (Join-Path $Root $name)
+    }
+    if (@($inputs | Where-Object LastWriteTimeUtc -gt $index.LastWriteTimeUtc).Count) {
+        throw 'Frontend sources are newer than dist/index.html; rerun npm run build'
+    }
+    $html = Get-Content -LiteralPath $index.FullName -Raw -Encoding UTF8
+    $names = @([regex]::Matches($html, '(?:src|href)\s*=\s*["'']/assets/([A-Za-z0-9._-]+\.(?:js|css))["'']') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    if (!@($names | Where-Object { $_ -like '*.js' }).Count) {
+        throw 'Expected a fresh frontend JavaScript entry point in dist/index.html'
+    }
+    $nativeInputs = @(Get-ChildItem -LiteralPath (Join-Path $Root 'src-tauri/src') -Recurse -File)
+    $nativeInputs += @(Get-ChildItem -LiteralPath (Join-Path $Root 'src-tauri/icons') -Recurse -File)
+    foreach ($name in @('Cargo.toml','Cargo.lock','build.rs','tauri.conf.json')) {
+        $nativeInputs += Get-Item -LiteralPath (Join-Path $Root "src-tauri/$name")
+    }
+    if (@($nativeInputs | Where-Object LastWriteTimeUtc -gt $Exe.LastWriteTimeUtc).Count) {
+        throw 'Native sources are newer than executable; rerun native tests and build'
+    }
+    if ($Exe.LastWriteTimeUtc -lt $index.LastWriteTimeUtc) {
+        throw 'Native executable is older than frontend build; rebuild with custom-protocol'
+    }
+    foreach ($name in $names) {
+        $asset = Get-Item -LiteralPath (Join-Path $Root "dist/assets/$name") -ErrorAction Stop
+        if ($asset.PSIsContainer -or $Exe.LastWriteTimeUtc -lt $asset.LastWriteTimeUtc -or !$Embedded.Contains($name)) {
+            throw 'Native executable does not embed the current frontend; rebuild with custom-protocol'
+        }
+    }
+}
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     if (!$PackageOnly) {
@@ -7,6 +41,8 @@ try {
         if ($LASTEXITCODE) { throw 'npm ci failed' }
         npm.cmd test
         if ($LASTEXITCODE) { throw 'Frontend tests failed' }
+        npm.cmd run check
+        if ($LASTEXITCODE) { throw 'Frontend check failed' }
         npm.cmd run build
         if ($LASTEXITCODE) { throw 'Frontend build failed' }
         cargo test --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol
@@ -23,8 +59,13 @@ try {
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
     $pe = [BitConverter]::ToInt32($bytes, 60)
     if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected x64 executable' }
+    $embedded = [Text.Encoding]::ASCII.GetString($bytes)
+    Assert-FrontendProvenance (Get-Location).Path (Get-Item -LiteralPath $exe) $embedded
     $paths = @('LICENSE','README.md','NOTICE.md','QA.md','THIRD_PARTY.md')
     $out = "out/$name"
+    if (Test-Path -LiteralPath $out) {
+        throw 'Payload already exists. Move the previous versioned payload away before packaging.'
+    }
     New-Item -Type Directory -Path "$out/docs/WebView2" -Force | Out-Null
     Copy-Item -LiteralPath $exe -Destination "$out/CarbonClock.exe"
     Copy-Item -LiteralPath $paths -Destination $out
@@ -32,14 +73,28 @@ try {
     Copy-Item -Path docs/*.png -Destination "$out/docs"
     Copy-Item docs/carbon-clock.svg -Destination "$out/docs"
     $paths += @('docs/WebView2/*.txt', 'docs/*.png', 'docs/carbon-clock.svg', 'CarbonClock.exe')
-    if ([Text.Encoding]::ASCII.GetString($bytes) -match 'WebView2Loader\.dll') {
+    if ($embedded -match 'WebView2Loader\.dll') {
         Copy-Item -LiteralPath (Join-Path $build 'WebView2Loader.dll') -Destination $out
         $paths += 'WebView2Loader.dll'
     }
+    $payloadRoot = (Resolve-Path -LiteralPath $out).Path
+    $expected = @(foreach ($item in $paths) {
+        Get-ChildItem -Path (Join-Path $out $item) -File | ForEach-Object {
+            $_.FullName.Substring($payloadRoot.Length + 1).Replace('\','/')
+        }
+    })
+    $actual = @(Get-ChildItem -LiteralPath $payloadRoot -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($payloadRoot.Length + 1).Replace('\','/')
+    })
+    if (@(Compare-Object ($expected | Sort-Object -Unique) ($actual | Sort-Object -Unique)).Count -or
+        @(Get-ChildItem -LiteralPath $payloadRoot -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue).Count) {
+        throw 'Unexpected payload files or reparse points'
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $dest = (Resolve-Path out).Path
-    $bundle = Join-Path $dest "$name.zip"
-    $tmp = Join-Path $dest "$name-$([Guid]::NewGuid()).tmp"
+    # The ZIP is deliberately a sibling of the installer payload directory.
+    $bundleRoot = (Resolve-Path -LiteralPath 'out').Path
+    $bundle = Join-Path $bundleRoot "$name.zip"
+    $tmp = Join-Path $bundleRoot "$name-$([Guid]::NewGuid()).tmp"
     $zip = [IO.Compression.ZipFile]::Open($tmp, 'Create')
     try {
         $root = (Resolve-Path $out).Path

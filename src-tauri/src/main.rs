@@ -1,5 +1,4 @@
 #![windows_subsystem = "windows"]
-mod cloud;
 #[cfg(windows)]
 mod cover;
 #[cfg(target_os = "macos")]
@@ -7,6 +6,8 @@ mod cover;
 mod cover;
 mod db;
 mod model;
+#[cfg(test)]
+mod path_audit;
 #[cfg(windows)]
 mod platform;
 #[cfg(target_os = "macos")]
@@ -20,7 +21,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::mpsc};
 use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, WindowEvent,
 };
 
 fn call(app: &AppHandle, op: String, data: Value) -> Result<Value, String> {
@@ -49,32 +50,31 @@ async fn dispatch(
     {
         return Err("invalid".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    let from_mini = window.label() == "mini";
+    let relay = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         if op == "export" {
             let Some(path) = platform::file(true) else {
                 return Ok(Value::Null);
             };
+            let mut export = call(&app, op, data)?;
+            let durable_only = export["durableOnly"] == true;
             let b: db::Backup =
-                serde_json::from_value(call(&app, op, data)?).map_err(|_| "invalid")?;
-            let tmp = path.with_extension(format!("{}.tmp", model::id()));
-            use std::io::Write;
-            let mut f = std::fs::File::create_new(&tmp).map_err(|_| "disk")?;
-            f.write_all(&b.bytes().map_err(|_| "invalid")?)
-                .and_then(|_| f.sync_all())
-                .map_err(|_| "disk")?;
-            drop(f);
-            std::fs::rename(tmp, path).map_err(|_| "disk")?;
-            return Ok(Value::Bool(true));
+                serde_json::from_value(export["backup"].take()).map_err(|_| "invalid")?;
+            b.write_file(&path).map_err(|e| {
+                if matches!(e.to_string().as_str(), "invalid" | "size") {
+                    "invalid"
+                } else {
+                    "disk"
+                }
+            })?;
+            return Ok(serde_json::json!({"durableOnly": durable_only}));
         }
         if op == "import" {
             let Some(path) = platform::file(false) else {
                 return Ok(Value::Null);
             };
-            if path.metadata().map_err(|_| "invalid")?.len() > 128 * 1024 * 1024 {
-                return Err("invalid".into());
-            }
-            let b = db::Backup::read(&std::fs::read(path).map_err(|_| "invalid")?)
-                .map_err(|_| "invalid")?;
+            let b = db::Backup::read_file(&path).map_err(|_| "invalid")?;
             return call(
                 &app,
                 "preview".into(),
@@ -87,7 +87,15 @@ async fn dispatch(
         call(&app, op, data)
     })
     .await
-    .map_err(|_| "invalid")?
+    .map_err(|_| "invalid")?;
+    if from_mini {
+        if let Err(code) = &result {
+            if code != "stale" {
+                let _ = relay.emit_to("main", "command-error", code);
+            }
+        }
+    }
+    result
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--cover") {

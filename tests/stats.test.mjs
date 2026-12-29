@@ -4,6 +4,7 @@ import {
   intensity,
   quartiles,
   aggregate,
+  combineAggregates,
   bounds,
   monday,
 } from "../src/stats.js";
@@ -46,7 +47,7 @@ test("relative heatmap ignores zero days and handles ties", () => {
   );
   assert.deepEqual(quartiles([0, 1, 2, 3]), [1, 2, 3]);
 });
-import { until } from "../src/lib.ts";
+import { until, countLabel } from "../src/lib.ts";
 test("one-off times merge with weekly times across midnight", () => {
   const p = {
     rules: [
@@ -56,4 +57,30 @@ test("one-off times merge with weekly times across midnight", () => {
   };
   assert.equal(until(p, new Date("2027-01-01T00:10")), "02:00");
   assert.equal(until(p, new Date("2027-01-08T00:10")), "");
+});
+
+test("cached completed history plus current matches full statistics and never mutates cache", () => {
+  const first="2026-12-28", second="2026-12-29";
+  const history=[
+    {subject:"a",recovered:false,segments:[{date:first,ms:100,start:0,offset:0},{date:second,ms:200,start:1000,offset:0}]},
+    {subject:"b",recovered:true,segments:[{date:second,ms:333,start:2000,offset:0}]},
+  ];
+  const current={subject:"a",recovered:false,segments:[{date:second,ms:123,start:3000,offset:0}]};
+  for(const filter of [null,[],["a"],["b"],["a","b"]]) for(const day of ["",first,second]) {
+    const cached=aggregate(history,filter,first,second,day);
+    const before=aggregate(history,filter,first,second,day);
+    const actual=combineAggregates(aggregate([current],filter,first,second,day),cached);
+    assert.deepEqual(actual,aggregate([current,...history],filter,first,second,day));
+    assert.deepEqual(cached,before);
+  }
+});
+
+test("local backup confirmation uses correct Russian and English plurals", () => {
+  const ru=["сессия","сессии","сессий"], en=["session","sessions"];
+  for(const [n,word] of [[0,"сессий"],[1,"сессия"],[2,"сессии"],[4,"сессии"],[5,"сессий"],[11,"сессий"],[14,"сессий"],[21,"сессия"],[22,"сессии"],[105,"сессий"],[112,"сессий"]]) {
+    assert.equal(countLabel(n,true,ru,en),n+" "+word);
+  }
+  assert.equal(countLabel(1,false,ru,en),"1 session");
+  assert.equal(countLabel(0,false,ru,en),"0 sessions");
+  assert.equal(countLabel(2,false,ru,en),"2 sessions");
 });

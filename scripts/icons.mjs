@@ -72,7 +72,7 @@ function png(n, mode) {
     chunk("IEND", Buffer.alloc(0)),
   ]);
 }
-for (const name of ["icon", "pause", "off", "eye"])
+for (const name of ["icon"])
   writeFileSync(path + name + ".png", png(name === "icon" ? 256 : 64, name));
 const sizes = [16, 20, 24, 32, 48, 64, 128, 256];
 let header = Buffer.alloc(6 + 16 * sizes.length),
@@ -91,3 +91,6 @@ const images = sizes.map((n, i) => {
   return b;
 });
 writeFileSync(path + "icon.ico", Buffer.concat([header, ...images]));
+
+// Tray artwork has a separate transparent generator; main icon remains unchanged.
+await import("./tray-icons.mjs");

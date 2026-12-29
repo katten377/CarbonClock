@@ -27,6 +27,83 @@ pub struct Rule {
     pub end: i64,
     pub enabled: bool,
 }
+// Preserve the original single-letter value in schema-1 backups. Interpret
+// it as Ctrl+Alt+letter without rewriting/checksumming it during deserialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Hotkey {
+    pub modifiers: u8,
+    pub key: u8,
+}
+impl Hotkey {
+    pub const CTRL: u8 = 1;
+    pub const ALT: u8 = 2;
+    pub const SHIFT: u8 = 4;
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.len() == 1 && raw.as_bytes()[0].is_ascii_uppercase() {
+            return Some(Self {
+                modifiers: Self::CTRL | Self::ALT,
+                key: raw.as_bytes()[0],
+            });
+        }
+        let (prefix, letter) = raw.rsplit_once('+')?;
+        let modifiers = match prefix {
+            "Ctrl" => Self::CTRL,
+            "Alt" => Self::ALT,
+            "Shift" => Self::SHIFT,
+            "Ctrl+Alt" => Self::CTRL | Self::ALT,
+            "Ctrl+Shift" => Self::CTRL | Self::SHIFT,
+            "Alt+Shift" => Self::ALT | Self::SHIFT,
+            "Ctrl+Alt+Shift" => Self::CTRL | Self::ALT | Self::SHIFT,
+            _ => return None,
+        };
+        let key = if letter.len() == 1
+            && (letter.as_bytes()[0].is_ascii_uppercase() || letter.as_bytes()[0].is_ascii_digit())
+        {
+            letter.as_bytes()[0]
+        } else {
+            // Stable virtual-key values shared by the Windows and Carbon adapters.
+            match letter {
+                "Backspace" => 0x08,
+                "Enter" => 0x0d,
+                "Space" => 0x20,
+                "PageUp" => 0x21,
+                "PageDown" => 0x22,
+                "End" => 0x23,
+                "Home" => 0x24,
+                "Left" => 0x25,
+                "Up" => 0x26,
+                "Right" => 0x27,
+                "Down" => 0x28,
+                "Insert" => 0x2d,
+                "Delete" => 0x2e,
+                "F1" => 0x70,
+                "F2" => 0x71,
+                "F3" => 0x72,
+                "F4" => 0x73,
+                "F5" => 0x74,
+                "F6" => 0x75,
+                "F7" => 0x76,
+                "F8" => 0x77,
+                "F9" => 0x78,
+                "F10" => 0x79,
+                "F11" => 0x7a,
+                _ => return None,
+            }
+        };
+        // Shift alone is safe only with function keys (not ordinary typing or
+        // text selection). Never capture system-close/system-menu/SAS chords.
+        if modifiers == Self::SHIFT && !(0x70..=0x7a).contains(&key)
+            || modifiers & Self::ALT != 0 && matches!(key, 0x73 | 0x20)
+            || modifiers & (Self::CTRL | Self::ALT) == (Self::CTRL | Self::ALT) && key == 0x2e
+        {
+            return None;
+        }
+        Some(Self { modifiers, key })
+    }
+    pub fn registration_id(self) -> i32 {
+        0x1000 + ((self.modifiers as i32) << 8) + self.key as i32
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Prefs {
@@ -118,8 +195,7 @@ impl Profile {
             "invalid"
         );
         ensure!(
-            p.hotkey.len() == 1
-                && p.hotkey.as_bytes()[0].is_ascii_uppercase()
+            Hotkey::parse(&p.hotkey).is_some()
                 && ["day", "week", "month", "year", "range"].contains(&p.period.as_str()),
             "invalid"
         );
@@ -511,17 +587,24 @@ impl Timer {
             }
             return;
         }
-        if idle >= MIN || idle < 0 {
+        let pomo = finished && !command_pause;
+        let active_input = (0..MIN).contains(&idle);
+        if !active_input {
             if idle >= MIN.max(p.seconds * 1000) {
                 self.eye = 0
             }
-            return;
+            // Eye protection is activity-based, but a running Pomodoro
+            // also measures passive reading or watching a lecture. Its due
+            // break must not disappear just because there was no input.
+            if !pomo {
+                return;
+            }
         }
-        if p.eyes {
+        if p.eyes && active_input {
             self.eye += dt
         }
-        let pomo = finished && !command_pause;
         let eye = p.eyes
+            && active_input
             && ((pomo && p.sync_breaks)
                 || (self.eye >= p.interval * MIN && (command_pause || self.eye_remaining(p) <= 0)));
         if !eye && !pomo {

@@ -7,17 +7,22 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile, install, upgrade and uninstall
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: ./scripts/build.ps1
+        shell: pwsh
+      - name: Compile current installer, install, upgrade and uninstall
+        shell: pwsh
         run: |
-          $name = 'CarbonClock-1.0.0-win-x64'
-          gh release download v1.0.0 -p "$name.zip"
-          if ((Get-FileHash "$name.zip").Hash -ne '8022e842725d843035ff14493f4887d0cf86acf3ecd8e94bcbbaa4ca5d27c72d') {throw 'ZIP mismatch'}
-          Expand-Archive "$name.zip" .
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "CarbonClock-$version-win-x64"
+          $payload = (Resolve-Path "out/$name").Path
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $compiler)) {choco install innosetup --version=6.4.3 -y --no-progress}
-          & $compiler scripts/setup.iss
+          & $compiler "/DAppVer=$version" "/DPayload=$payload" scripts/setup.iss
           if ($LASTEXITCODE) {throw 'Compiler failed'}
           $dir = "$env:LOCALAPPDATA\Programs\CarbonClock"
           $data = "$env:LOCALAPPDATA\CarbonClock"
@@ -29,8 +34,8 @@ jobs:
           foreach ($lang in 'russian','english') {
             $proc = Start-Process "out\$name-setup.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=$lang" -PassThru -Wait -WindowStyle Hidden
             if ($proc.ExitCode) {throw "Install failed $($proc.ExitCode)"}
-            foreach ($file in Get-ChildItem $name -File -Recurse) {
-              $rel = [IO.Path]::GetRelativePath((Resolve-Path $name).Path,$file.FullName)
+            foreach ($file in Get-ChildItem $payload -File -Recurse) {
+              $rel = [IO.Path]::GetRelativePath((Resolve-Path $payload).Path,$file.FullName)
               if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash "$dir\$rel").Hash) {throw $rel}
             }
             if ((Get-ItemPropertyValue $key CarbonClock) -ne ('"'+$dir+'\CarbonClock.exe" --tray')) {throw 'Autostart'}

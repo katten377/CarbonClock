@@ -59,15 +59,6 @@ export type View = {
   eyeNext: boolean;
   longNext: boolean;
   hidden: boolean;
-  cloud?: {
-    configured: boolean;
-    busy: boolean;
-    last: number;
-    conflict: boolean;
-    error: boolean;
-    connected: boolean;
-    files: { created: number; id: string; size: number }[];
-  };
   profile: Profile;
   current: Session | null;
   running: boolean;
@@ -96,7 +87,7 @@ export async function cmd(op: string, data: unknown = null) {
   try {
     return await invoke("dispatch", { op, data });
   } catch (e) {
-    if (String(e) !== "stale") error.set(String(e));
+    error.set(String(e) === "stale" ? "changed" : String(e));
     return undefined;
   }
 }
@@ -109,6 +100,18 @@ export function update(
     ver: v.ver,
     value: { subjects, prefs: { ...v.profile.prefs, ...patch } },
   });
+}
+export function countLabel(
+  count: number,
+  russian: boolean,
+  ru: [string, string, string],
+  en: [string, string],
+) {
+  const last = count % 10, tens = count % 100;
+  const word = russian
+    ? tens >= 11 && tens <= 14 ? ru[2] : last === 1 ? ru[0] : last >= 2 && last <= 4 ? ru[1] : ru[2]
+    : count === 1 ? en[0] : en[1];
+  return count + " " + word;
 }
 export const pad = (n: number) => String(n).padStart(2, "0");
 export const duration = (ms: number) => {

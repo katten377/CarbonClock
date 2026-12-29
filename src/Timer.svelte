@@ -2,6 +2,7 @@
   import { preventDefault } from "svelte/legacy";
 
   import { tick } from "svelte";
+  import { askConfirmation } from "./confirmation";
   import {
     clock,
     cmd,
@@ -10,6 +11,7 @@
     lang,
     sum,
     duration,
+    error,
     countdown,
     localDay,
     until,
@@ -24,6 +26,7 @@
   }
   let daily = $derived(totalMinutes(0)),
     weekly = $derived(totalMinutes(1));
+  let editorError = $state("");
   let modal: HTMLDialogElement,
     draft: Subject = $state(blank()),
     candidate = $state(""),
@@ -57,6 +60,7 @@
     };
   }
   async function edit(s = blank()) {
+    editorError = "";
     draft = { ...s };
     goals = [s.daily, s.weekly].map((n) => ({
       hours: Math.floor(n / 60),
@@ -85,7 +89,50 @@
       modal?.close();
       name = "";
       if (!s.archived) archive = false;
+    } else {
+      editorError = $lang(
+        "Не удалось сохранить занятие. Проверьте данные и повторите.",
+        "Could not save the activity. Check the values and try again.",
+      );
     }
+  }
+  async function removeHistory() {
+    const id = draft.id;
+    const subject = list.find((s) => s.id === id && s.archived);
+    if (!subject) return;
+    const historyRevision = v.history;
+    if (
+      !(await askConfirmation({
+        title: $lang("Удалить историю занятия?", "Delete activity history?"),
+        message:
+          $lang("Все записи времени занятия «", "All time records for “") +
+          subject.name +
+          $lang(
+            "» будут удалены без возможности отмены. Само занятие останется в архиве.",
+            "” will be permanently deleted. The activity will stay in the archive.",
+          ),
+        accept: $lang("Удалить историю", "Delete history"),
+        cancel: $lang("Отмена", "Cancel"),
+      }))
+    )
+      return;
+    if (
+      v.history !== historyRevision ||
+      !list.some((s) => s.id === id && s.archived)
+    ) {
+      error.set("changed");
+      editorError = $lang(
+        "Данные изменились. Повторите действие.",
+        "Data changed. Try again.",
+      );
+      return;
+    }
+    if ((await cmd("delete", { id, ver: v.ver })) !== undefined) modal?.close();
+    else
+      editorError = $lang(
+        "Не удалось удалить историю. Повторите действие.",
+        "Could not delete history. Try again.",
+      );
   }
   function select(s: Subject) {
     if (v.current) {
@@ -121,9 +168,17 @@
   );
   let today = $derived(localDay(v ? new Date() : undefined));
   let monday = $derived(weekStart(today));
-  let totals = $derived(
-    aggregate([...$history, ...(v.current ? [v.current] : [])], today, monday),
-  );
+  let completedTotals = $derived(aggregate($history, today, monday));
+  let totals = $derived.by(() => {
+    const current = v.current;
+    if (!current) return completedTotals;
+    const active = aggregate([current], today, monday)[current.subject];
+    const before = completedTotals[current.subject] || { day: 0, week: 0 };
+    return {
+      ...completedTotals,
+      [current.subject]: { day: before.day + active.day, week: before.week + active.week },
+    };
+  });
   let total = $derived(Object.values(totals).reduce((n, x) => n + x.day, 0));
   let now = $derived(v && new Date());
   let limit = $derived(v.blocked ? until(p) : "");
@@ -375,15 +430,24 @@
     </footer>
   {/if}
 </main>
-<dialog bind:this={modal}>
+<dialog bind:this={modal} aria-labelledby="activity-dialog-title">
   {#if draft}
     {const ix = $derived(list.findIndex((x) => x.id === draft.id))}
     <form
+      oninput={() => (editorError = "")}
+      oninvalidcapture={(e) => {
+        e.preventDefault();
+        if (!editorError) (e.target as HTMLElement)?.focus();
+        editorError = $lang(
+          "Проверьте название и значения целей.",
+          "Check the name and goal values.",
+        );
+      }}
       onsubmit={preventDefault(() =>
         save({ ...draft, daily, weekly, name: draft.name.trim() }),
       )}
     >
-      <h2>
+      <h2 id="activity-dialog-title">
         {ix === -1
           ? $lang("Новое занятие", "New activity")
           : $lang("Занятие", "Activity")}
@@ -502,24 +566,15 @@
           {#if draft.archived}<button
               type="button"
               class="danger"
-              onclick={() => {
-                if (
-                  confirm(
-                    $lang("Удалить всю историю", "Delete all history") +
-                      " «" +
-                      draft.name +
-                      "» (" +
-                      $history.filter((s) => s.subject === draft.id).length +
-                      ")?",
-                  )
-                ) {
-                  cmd("delete", { id: draft.id, ver: v.ver });
-                  modal.close();
-                }
-              }}
+              onclick={removeHistory}
             >
               {$lang("Удалить историю", "Delete history")}
             </button>{/if}
+        </div>
+      {/if}
+      {#if editorError}
+        <div class="notice-inline notice-error" role="alert">
+          <Icon name="warning" size={16} /><span>{editorError}</span>
         </div>
       {/if}
       <div class="actions">

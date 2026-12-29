@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { clock, lang, history, duration, localDay } from "./lib";
+  import { clock, lang, history, duration, localDay, error } from "./lib";
   import {
     aggregate,
+    combineAggregates,
     intensity,
     quartiles,
     shift,
@@ -33,6 +34,15 @@
     if (on) choice.add(id);
     else choice.delete(id);
     filter = [...choice];
+  }
+  function dateValue(input: HTMLInputElement, previous: string) {
+    if (input.validity.valid && input.value) {
+      if ($error === "invalidValue") error.set("");
+      return input.value;
+    }
+    input.value = previous;
+    error.set("invalidValue");
+    return null;
   }
   function move(n: number) {
     day = n === 0 ? today : n === -1 ? shift(start, -1) : shift(end, 1);
@@ -65,11 +75,17 @@
     focusDay(day, false);
   });
   let all = $derived($clock.profile.subjects);
-  let sessions = $derived(
-    $clock.current ? [$clock.current, ...$history] : $history,
-  );
+  let current = $derived($clock.current);
+  let hasSessions = $derived(!!current || $history.length > 0);
   let [start, end] = $derived(bounds(day, period, from, to));
-  let data = $derived(aggregate(sessions, filter, start, end, detail));
+  let completed = $derived(aggregate($history, filter, start, end, detail));
+  let completedBaseline = $derived(aggregate($history, null, start, end, ""));
+  let data = $derived(current
+    ? combineAggregates(aggregate([current], filter, start, end, detail), completed)
+    : completed);
+  let baseline = $derived(current
+    ? combineAggregates(aggregate([current], null, start, end, ""), completedBaseline)
+    : completedBaseline);
   let locale = $derived($clock.ru ? "ru-RU" : "en-GB");
   let pretty = $derived(
     new Intl.DateTimeFormat(locale, {
@@ -99,8 +115,7 @@
   let cells = $derived(calendar(first, last));
 
   let cuts = $derived.by(() => {
-    const baseline = aggregate(sessions, null, start, end, "").days;
-    return quartiles(cells.map((d) => baseline.get(d) || 0));
+    return quartiles(cells.map((d) => baseline.days.get(d) || 0));
   });
   let units = $derived(
     $lang(
@@ -178,13 +193,15 @@
         </button>
         <input
           type="date"
+          required
           aria-label={$lang("Дата", "Date")}
           max={today}
           value={day}
           onchange={(e) => {
-            if (e.currentTarget.validity.valid && e.currentTarget.value) {
+            const value = dateValue(e.currentTarget, day);
+            if (value) {
               detail = "";
-              day = e.currentTarget.value;
+              day = value;
               focusDay(day, false);
             }
           }}
@@ -209,8 +226,9 @@
         value={from}
         max={to}
         onchange={(e) => {
-          if (e.currentTarget.validity.valid) {
-            from = e.currentTarget.value;
+          const value = dateValue(e.currentTarget, from);
+          if (value) {
+            from = value;
             detail = "";
           }
         }}
@@ -223,8 +241,9 @@
         min={from}
         max={today}
         onchange={(e) => {
-          if (e.currentTarget.validity.valid) {
-            to = e.currentTarget.value;
+          const value = dateValue(e.currentTarget, to);
+          if (value) {
+            to = value;
             detail = "";
           }
         }}
@@ -302,7 +321,7 @@
       {$lang("Больше", "More")}
     </div>
   </div>
-  {#if !sessions.length}<p>
+  {#if !hasSessions}<p>
       {$lang(
         "Здесь появится время занятий.",
         "Your recorded time will appear here.",

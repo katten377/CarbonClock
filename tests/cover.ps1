@@ -82,7 +82,7 @@ foreach($case in @('hidden','visible','escape','disconnect')){
 
   if($case -eq 'disconnect'){$process.StandardInput.Close()}
   while(!$process.WaitForExit(150) -and [CoverTest]::Now() -lt $deadline+150){
-   if($case -ne 'disconnect'){$process.StandardInput.WriteLine('.')}
+   if($case -ne 'disconnect'){try {$process.StandardInput.WriteLine('.')} catch {if(!$process.WaitForExit(300)){throw}}}
   }
   if(!$process.HasExited){throw 'Timed out'}
   if($case -eq 'escape'){

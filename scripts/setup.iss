@@ -1,9 +1,14 @@
-#define Payload "..\CarbonClock-1.0.0-win-x64"
+#ifndef AppVer
+  #define AppVer "1.0.1"
+#endif
+#ifndef Payload
+  #define Payload "..\out\CarbonClock-" + AppVer + "-win-x64"
+#endif
 [Setup]
 AppId=dev.katten377.carbonclock
 AppName=CarbonClock
-AppVersion=1.0.0
-VersionInfoVersion=1.0.0.0
+AppVersion={#AppVer}
+VersionInfoVersion={#AppVer}.0
 AppPublisher=katten377
 AppPublisherURL=https://github.com/katten377/CarbonClock
 AppUpdatesURL=https://github.com/katten377/CarbonClock/releases
@@ -14,7 +19,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 OutputDir=..\out
-OutputBaseFilename=CarbonClock-1.0.0-win-x64-setup
+OutputBaseFilename=CarbonClock-{#AppVer}-win-x64-setup
 SetupIconFile=..\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\CarbonClock.exe
 WizardStyle=modern
@@ -30,7 +35,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "*.zip,*.7z,*.rar"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{userprograms}\CarbonClock"; Filename: "{app}\CarbonClock.exe"

@@ -6,6 +6,7 @@
 #import <unistd.h>
 
 extern void cc_event(int);
+extern void cc_hotkey(int32_t);
 extern void cc_painted(void);
 int64_t cc_time(bool continuous) {
     return clock_gettime_nsec_np(continuous ? CLOCK_MONOTONIC : CLOCK_UPTIME_RAW)/1000000;
@@ -28,7 +29,7 @@ bool cc_dark(void) {
 static OSStatus shortcut(EventHandlerCallRef handler,EventRef event,void *ctx) {
     EventHotKeyID idKey;
     if (GetEventParameter(event,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(idKey),NULL,&idKey)==noErr && idKey.signature=='CClk') {
-        cc_event(4);
+        cc_hotkey((int32_t)idKey.id);
         return noErr;
     }
     return eventNotHandledErr;
@@ -55,17 +56,57 @@ void cc_events(void) {
     EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
     InstallApplicationEventHandler(shortcut,1,&spec,NULL,NULL);
 }
-bool cc_key(unsigned char key) {
-    static EventHotKeyRef current=NULL;
-    static const UInt32 codes[]={0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6};
-    if(key<'A'||key>'Z')return false;
+// Two registrations may coexist during an atomic profile save. The old
+// registration remains valid until the replacement is safely persisted.
+static NSMutableDictionary<NSNumber *, NSValue *> *hotKeys;
+static UInt32 carbonKey(uint8_t key) {
+    static const UInt32 letters[]={kVK_ANSI_A,kVK_ANSI_B,kVK_ANSI_C,kVK_ANSI_D,kVK_ANSI_E,kVK_ANSI_F,kVK_ANSI_G,kVK_ANSI_H,kVK_ANSI_I,kVK_ANSI_J,kVK_ANSI_K,kVK_ANSI_L,kVK_ANSI_M,kVK_ANSI_N,kVK_ANSI_O,kVK_ANSI_P,kVK_ANSI_Q,kVK_ANSI_R,kVK_ANSI_S,kVK_ANSI_T,kVK_ANSI_U,kVK_ANSI_V,kVK_ANSI_W,kVK_ANSI_X,kVK_ANSI_Y,kVK_ANSI_Z};
+    static const UInt32 digits[]={kVK_ANSI_0,kVK_ANSI_1,kVK_ANSI_2,kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,kVK_ANSI_6,kVK_ANSI_7,kVK_ANSI_8,kVK_ANSI_9};
+    static const UInt32 functions[]={kVK_F1,kVK_F2,kVK_F3,kVK_F4,kVK_F5,kVK_F6,kVK_F7,kVK_F8,kVK_F9,kVK_F10,kVK_F11};
+    if(key>='A'&&key<='Z')return letters[key-'A'];
+    if(key>='0'&&key<='9')return digits[key-'0'];
+    if(key>=0x70&&key<=0x7a)return functions[key-0x70];
+    switch(key){
+        case 0x08:return kVK_Delete;
+        case 0x0d:return kVK_Return;
+        case 0x20:return kVK_Space;
+        case 0x21:return kVK_PageUp;
+        case 0x22:return kVK_PageDown;
+        case 0x23:return kVK_End;
+        case 0x24:return kVK_Home;
+        case 0x25:return kVK_LeftArrow;
+        case 0x26:return kVK_UpArrow;
+        case 0x27:return kVK_RightArrow;
+        case 0x28:return kVK_DownArrow;
+        case 0x2d:return kVK_Help;
+        case 0x2e:return kVK_ForwardDelete;
+        default:return UINT32_MAX;
+    }
+}
+bool cc_key_register(uint8_t modifiers,uint8_t key,uint32_t identifier) {
+    UInt32 physical=carbonKey(key);
+    if(physical==UINT32_MAX)return false;
+    UInt32 mods=(modifiers&1?controlKey:0)|(modifiers&2?optionKey:0)|(modifiers&4?shiftKey:0);
     __block bool ok=false;
     onMain(^{
-        EventHotKeyRef next=NULL;
-        EventHotKeyID code={'CClk',key};
-        if(RegisterEventHotKey(codes[key-'A'],controlKey|optionKey,code,GetApplicationEventTarget(),0,&next)==noErr){
-            if(current)UnregisterEventHotKey(current);
-            current=next;
+        if(!hotKeys)hotKeys=[NSMutableDictionary dictionary];
+        if(hotKeys[@(identifier)])return;
+        EventHotKeyRef ref=NULL;
+        EventHotKeyID code={'CClk',identifier};
+        if(RegisterEventHotKey(physical,mods,code,GetApplicationEventTarget(),0,&ref)==noErr){
+            hotKeys[@(identifier)]=[NSValue valueWithPointer:ref];
+            ok=true;
+        }
+    });
+    return ok;
+}
+bool cc_key_unregister(uint32_t identifier) {
+    __block bool ok=false;
+    onMain(^{
+        NSValue *value=hotKeys[@(identifier)];
+        if(!value)return;
+        if(UnregisterEventHotKey((EventHotKeyRef)value.pointerValue)==noErr){
+            [hotKeys removeObjectForKey:@(identifier)];
             ok=true;
         }
     });

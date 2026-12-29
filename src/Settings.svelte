@@ -1,20 +1,29 @@
+<script module lang="ts">
+  // A native file chooser may outlive this settings view.
+  let importing = $state(false);
+  let exporting = $state(false);
+</script>
+
 <script lang="ts">
   import { preventDefault } from "svelte/legacy";
 
-  import { onMount, tick } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
+  import { askConfirmation } from "./confirmation";
   import {
     clock,
     lang,
     cmd,
     update,
+    error,
     themes,
     hhmm,
     localDay,
+    countLabel,
     type Rule,
     type Prefs,
   } from "./lib";
   import Icon from "./Icon.svelte";
-  import Cloud from "./Cloud.svelte";
+  import HotkeyPicker from "./HotkeyPicker.svelte";
   interface Props {
     section?: string;
   }
@@ -73,21 +82,95 @@
   }
   let info = $state("");
   let opacity = $state<number | null>(null);
-  function set(key: keyof Prefs, value: unknown) {
-    return update(v, { [key]: value });
+  let saving = $state(false);
+  function waitForSnapshot(version: number) {
+    if (v.ver !== version) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let off = () => {};
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        off();
+        resolve();
+      };
+      const timeout = setTimeout(finish, 1200);
+      off = clock.subscribe((next) => {
+        if (next?.ver !== version) queueMicrotask(finish);
+      });
+    });
+  }
+  async function set(key: keyof Prefs, value: unknown) {
+    if (saving) {
+      error.set("changed");
+      return undefined;
+    }
+    saving = true;
+    const version = v.ver;
+    const hadChangedNotice = $error === "changed";
+    try {
+      const result = await update(v, { [key]: value });
+      if (result !== undefined) {
+        await waitForSnapshot(version);
+        // Keep a new conflict visible if a second click raced this save.
+        // Clear an older conflict only after a deliberate successful retry.
+        if (hadChangedNotice && $error === "changed") error.set("");
+      }
+      return result;
+    } finally {
+      saving = false;
+    }
+  }
+  async function setControl(input: HTMLInputElement | HTMLSelectElement, key: keyof Prefs, value: unknown) {
+    if ((await set(key, value)) === undefined && input.isConnected) {
+      if (input instanceof HTMLInputElement && input.type === "checkbox")
+        input.checked = !!p[key];
+      else input.value = String(p[key]);
+    }
   }
   function number(input: HTMLInputElement, key: keyof Prefs) {
-    if (!input.reportValidity()) {
+    if (!input.checkValidity()) {
       input.value = String(p[key]);
+      error.set("invalidValue");
       return;
     }
-    set(key, input.valueAsNumber);
+    return setControl(input, key, input.valueAsNumber);
   }
-  function changeRule(r: Rule) {
-    return set(
+  async function removeRule(rule: Rule) {
+    const id = rule.id;
+    const snapshot = JSON.stringify(rule);
+    if (
+      !(await askConfirmation({
+        title: $lang("Удалить исключение?", "Delete exception?"),
+        message: rule.name
+          ? $lang("Исключение «", "The exception “") +
+            rule.name +
+            $lang(
+              "» будет удалено из расписания.",
+              "” will be removed from the schedule.",
+            )
+          : $lang(
+              "Этот интервал будет удалён из расписания. Напоминания о перерывах снова смогут срабатывать в это время.",
+              "This interval will be removed. Break reminders can run during these hours again.",
+            ),
+        accept: $lang("Удалить", "Delete"),
+        cancel: $lang("Отмена", "Cancel"),
+      }))
+    )
+      return;
+    if (!p.rules.some((r) => r.id === id && JSON.stringify(r) === snapshot)) {
+      error.set("changed");
+      return;
+    }
+    await set(
       "rules",
-      p.rules.map((x) => (x.id === r.id ? r : x)),
+      p.rules.filter((r) => r.id !== id),
     );
+  }
+  async function changeRule(r: Rule, input: HTMLInputElement) {
+    if ((await set("rules", p.rules.map((x) => (x.id === r.id ? r : x)))) === undefined && input.isConnected)
+      input.checked = !!p.rules.find((x) => x.id === r.id)?.enabled;
   }
   function minutes(input: string) {
     const [h, m] = input.split(":").map(Number);
@@ -113,30 +196,53 @@
             )
             .at(-1) ?? "timer");
   }
+  let alive = true;
+  onDestroy(() => {
+    alive = false;
+  });
   async function restore() {
-    const b = (await cmd("import")) as {
-      date: number;
-      count: number;
-      subjects: number;
-    } | null;
-    if (!b) return;
-    const label =
-      new Date(b.date).toLocaleString(v.ru ? "ru-RU" : "en-GB") +
-      " · " +
-      b.count +
-      $lang(" сессий", " sessions");
-    if (
-      confirm(
-        label +
+    if (importing || exporting) return;
+    importing = true;
+    try {
+      const b = (await cmd("import")) as {
+        date: number;
+        count: number;
+        subjects: number;
+        token: string;
+      } | null;
+      if (!b) return;
+      if (typeof b.token !== "string" || !b.token) {
+        error.set("invalid");
+        return;
+      }
+      const consent = { token: b.token };
+      if (!alive) {
+        await cmd("cancelImport", consent);
+        return;
+      }
+      const label =
+        new Date(b.date).toLocaleString(v.ru ? "ru-RU" : "en-GB") +
+        " · " +
+        countLabel(b.count, v.ru, ["сессия", "сессии", "сессий"], ["session", "sessions"]) +
+        " · " +
+        countLabel(b.subjects, v.ru, ["занятие", "занятия", "занятий"], ["activity", "activities"]);
+      const accepted = await askConfirmation({
+        title: $lang("Восстановить резервную копию?", "Restore a backup?"),
+        message:
+          label +
           "\n" +
           $lang(
-            "Заменить локальную историю и настройки? Текущие данные сохранятся в отдельной копии.",
-            "Replace local history and settings? A safety copy will be saved.",
+            "Локальная история и настройки будут заменены. Текущие данные сохранятся в отдельном файле.",
+            "Local history and settings will be replaced. A safety copy will be saved.",
           ),
-      )
-    )
-      await cmd("restore");
-    else await cmd("cancelImport");
+        accept: $lang("Восстановить", "Restore"),
+        cancel: $lang("Отмена", "Cancel"),
+      });
+      if (!accepted || !alive || (await cmd("restore", consent)) === undefined)
+        await cmd("cancelImport", consent);
+    } finally {
+      importing = false;
+    }
   }
   onMount(() => {
     if (section) jump(section);
@@ -148,7 +254,8 @@
     <span>{text}</span><input
       type="checkbox"
       checked={!!p[key]}
-      onchange={(e) => set(key, e.currentTarget.checked)}
+      disabled={saving}
+      onchange={(e) => setControl(e.currentTarget, key, e.currentTarget.checked)}
     />
   </label>
 {/snippet}
@@ -160,6 +267,7 @@
       {min}
       {max}
       value={Number(p[key])}
+      disabled={saving}
       onchange={(e) => number(e.currentTarget, key)}
     />
   </label>
@@ -181,7 +289,11 @@
         {$lang("Все перерывы", "All breaks")}<input
           type="checkbox"
           checked={!p.muted}
-          onchange={() => cmd("mute")}
+          disabled={saving}
+          onchange={async (e) => {
+            const input = e.currentTarget;
+            if ((await cmd("mute")) === undefined && input.isConnected) input.checked = !p.muted;
+          }}
         />
       </label>
       {@render toggle("pomo", $lang("Помодоро", "Pomodoro"))}
@@ -290,19 +402,15 @@
           <input
             type="checkbox"
             checked={rule.enabled}
+            disabled={saving}
             aria-label={$lang("Включить исключение", "Enable exception")}
-            onchange={() => changeRule({ ...rule, enabled: !rule.enabled })}
+            onchange={(e) => changeRule({ ...rule, enabled: e.currentTarget.checked }, e.currentTarget)}
           />
           <button
             class="icon plain"
             aria-label={$lang("Удалить", "Delete")}
-            onclick={() => {
-              if (confirm($lang("Удалить исключение?", "Delete exception?")))
-                set(
-                  "rules",
-                  p.rules.filter((x) => x.id !== rule.id),
-                );
-            }}
+            disabled={saving}
+            onclick={() => removeRule(rule)}
           >
             <Icon name="close" />
           </button>
@@ -311,6 +419,11 @@
       {#if draft}
         <form
           class="rule-editor"
+          oninvalidcapture={(e) => {
+            e.preventDefault();
+            error.set("invalidValue");
+            (e.target as HTMLElement)?.focus();
+          }}
           onsubmit={preventDefault(async () => {
             if (draft) await saveRules(draft);
           })}
@@ -426,7 +539,7 @@
               {$lang("Отмена", "Cancel")}
             </button><button
               class="primary"
-              disabled={(!draft.date && !draft.days.length) ||
+              disabled={saving || (!draft.date && !draft.days.length) ||
                 slots.some((x) => x.start === x.end)}
             >
               {$lang("Сохранить", "Save")}
@@ -447,26 +560,16 @@
           min="0"
           max="100"
           value={opacity ?? p.opacity}
+          disabled={saving}
           oninput={(e) => (opacity = e.currentTarget.valueAsNumber)}
           onchange={async (e) => {
-            await set("opacity", e.currentTarget.valueAsNumber);
+            await setControl(e.currentTarget, "opacity", e.currentTarget.valueAsNumber);
             opacity = null;
           }}
         /><output>{opacity ?? p.opacity}%</output>
       </label>
 
-      <label class="setting">
-        {$lang("Клавиши пропуска кликов", "Click-through shortcut")}<span>
-          Ctrl + Alt +
-        </span><select
-          value={p.hotkey}
-          onchange={(e) => set("hotkey", e.currentTarget.value)}
-        >
-          {#each "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("") as letter}<option>
-              {letter}
-            </option>{/each}
-        </select>
-      </label>
+      <HotkeyPicker value={p.hotkey} disabled={saving} commit={(chord) => set("hotkey", chord)} />
       <button onclick={() => cmd("reset")}>
         {$lang("Вернуть окно на экран", "Reset window position")}
       </button>
@@ -480,6 +583,7 @@
             <button
               class={["language", { active: p.lang === code }]}
               aria-pressed={p.lang === code}
+              disabled={saving}
               onclick={() => set("lang", code)}
             >
               {[$lang("Системный", "System"), "Русский", "English"][i]}
@@ -490,7 +594,8 @@
       <label class="setting">
         {$lang("Тема", "Theme")}<select
           value={p.theme}
-          onchange={(e) => set("theme", e.currentTarget.value)}
+          disabled={saving}
+          onchange={(e) => setControl(e.currentTarget, "theme", e.currentTarget.value)}
         >
           <option value="system">{$lang("Системная", "System")}</option><option
             value="light"
@@ -502,7 +607,8 @@
       <label class="setting">
         {$lang("Акцент", "Accent")}<select
           value={p.accent}
-          onchange={(e) => set("accent", e.currentTarget.value)}
+          disabled={saving}
+          onchange={(e) => setControl(e.currentTarget, "accent", e.currentTarget.value)}
         >
           {#each themes as theme, i}<option value={theme}>
               {$lang(
@@ -518,9 +624,13 @@
       <label class="setting">
         {$lang("Запускать при входе в систему", "Start at login")}<input
           type="checkbox"
-          disabled={v.qa}
+          disabled={v.qa || saving}
           checked={v.startup}
-          onchange={(e) => cmd("startup", { enabled: e.currentTarget.checked })}
+          onchange={async (e) => {
+            const input = e.currentTarget;
+            if ((await cmd("startup", { enabled: input.checked })) === undefined && input.isConnected)
+              input.checked = v.startup;
+          }}
         />
       </label>
       <p>
@@ -535,20 +645,44 @@
     </section>
     <section id="copies">
       <h2 tabindex="-1">{labels[6]}</h2>
+      <p>
+        {$lang(
+          "История, занятия и настройки хранятся на этом компьютере. Сохраните JSON-копию в удобном месте, чтобы перенести данные или восстановиться после переустановки.",
+          "History, activities and settings are stored on this computer. Save a JSON backup to transfer your data or restore it after reinstalling.",
+        )}
+      </p>
       <div class="inline">
         <button
+          disabled={exporting || importing}
           onclick={async () => {
-            if (await cmd("export"))
-              info = $lang("Копия сохранена", "Backup saved");
+            if (exporting || importing) return;
+            exporting = true;
+            info = "";
+            try {
+              const result = await cmd("export") as {durableOnly: boolean} | null | undefined;
+              if (result && alive) {
+                info = result.durableOnly
+                  ? $lang("Сохранена последняя успешно записанная история", "Last successfully saved history exported")
+                  : $lang("Копия сохранена", "Backup saved");
+                await tick();
+                if (alive) document.querySelector("#copies .notice-inline")?.scrollIntoView({block: "nearest"});
+              }
+            } finally {
+              exporting = false;
+            }
           }}
         >
           {$lang("Сохранить в файл", "Export backup")}
-        </button><button disabled={!!v.current || !!v.rest} onclick={restore}>
+        </button><button
+          disabled={!!v.current || !!v.rest || importing || exporting}
+          onclick={restore}
+        >
           {$lang("Восстановить из файла", "Import backup")}
         </button>
       </div>
-      <small role="status">{info}</small>
-      <Cloud />
+      {#if info}<div class="notice-inline" role="status">
+          <Icon name="check" size={16} /><span>{info}</span>
+        </div>{/if}
     </section>
   </div>
 </main>

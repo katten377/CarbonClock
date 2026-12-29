@@ -32,16 +32,74 @@ pub fn show(app: &AppHandle) {
         let _ = w.set_focus();
     }
 }
-fn tray(app: &AppHandle, ru: bool, blocked: bool, p: &Prefs, rest: bool, mini: bool) {
+fn rest_hidden(t: &Timer) -> bool {
+    t.rest.as_ref().is_some_and(|r| t.last.tick < r.hide_until)
+}
+fn rest_end_available(t: &Timer) -> bool {
+    t.rest.is_some() && !rest_hidden(t)
+}
+fn scheduled_pause(t: &Timer, p: &Prefs) -> bool {
+    t.blocked && !p.muted && (p.eyes || p.pomo)
+}
+fn tray_tip(t: &Timer, p: &Prefs, ru: bool, failed: bool) -> String {
+    if failed {
+        return if ru {
+            "Сохранение приостановлено — откройте CarbonClock"
+        } else {
+            "Saving stopped — open CarbonClock"
+        }
+        .into();
+    }
+    if let Some(r) = &t.rest {
+        let seconds = ((r.until - t.last.tick).max(0) + 999) / 1000;
+        let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+        let label = match (ru, r.pomo, r.long) {
+            (true, true, true) => "Длинный перерыв",
+            (true, true, false) => "Перерыв",
+            (true, false, _) => "Отдых для глаз",
+            (false, true, true) => "Long break",
+            (false, true, false) => "Break",
+            (false, false, _) => "Eye break",
+        };
+        return if ru {
+            format!("{label} — осталось {time}")
+        } else {
+            format!("{label} — {time} remaining")
+        };
+    }
+    if scheduled_pause(t, p) {
+        return if ru {
+            "Без перерывов по расписанию"
+        } else {
+            "Scheduled exception"
+        }
+        .into();
+    }
+    if p.muted || !p.eyes {
+        return if ru {
+            "Защита глаз выключена"
+        } else {
+            "Eye protection off"
+        }
+        .into();
+    }
+    let minutes = (t.eye_remaining(p).max(0) + MIN - 1) / MIN;
+    if ru {
+        format!("Защита глаз включена — отдых через {minutes} мин")
+    } else {
+        format!("Eye protection on — break in {minutes} min")
+    }
+}
+fn tray(app: &AppHandle, ru: bool, paused: bool, p: &Prefs, end_available: bool, mini: bool) {
     use tauri::menu::{Menu, MenuItem};
     let Some(tray) = app.tray_by_id("clock") else {
         return;
     };
     let off = p.muted || !p.eyes;
-    let icon: &[u8] = if off {
-        include_bytes!("../icons/off.png")
-    } else if blocked {
+    let icon: &[u8] = if paused {
         include_bytes!("../icons/pause.png")
+    } else if off {
+        include_bytes!("../icons/off.png")
     } else {
         include_bytes!("../icons/eye.png")
     };
@@ -55,7 +113,7 @@ fn tray(app: &AppHandle, ru: bool, blocked: bool, p: &Prefs, rest: bool, mini: b
         }
     };
     add("open", "Открыть CarbonClock", "Open CarbonClock");
-    if rest {
+    if end_available {
         add("end", "Закончить отдых", "End break")
     }
     if mini {
@@ -73,7 +131,6 @@ fn tray(app: &AppHandle, ru: bool, blocked: bool, p: &Prefs, rest: bool, mini: b
     let _ = tray.set_menu(Some(m));
 }
 pub struct Runtime {
-    cloud: crate::cloud::Cloud,
     pub db: Store,
     pub dir: PathBuf,
     pub qa: bool,
@@ -86,10 +143,11 @@ pub struct Runtime {
     saved_ms: i64,
     error: bool,
     notice: String,
-    pending: Option<Backup>,
+    pending: Option<PendingImport>,
     startup: bool,
     dark: bool,
     key: String,
+    capture_hotkey_until: i64,
 }
 impl Runtime {
     pub fn new(db: Store, dir: PathBuf, qa: bool) -> Self {
@@ -99,7 +157,6 @@ impl Runtime {
         t.blocked = db.profile.prefs.suppressed(t.last.wall);
         let notice = if db.recovered { "recovered" } else { "" }.to_string();
         Self {
-            cloud: crate::cloud::Cloud::new(dir.clone(), qa),
             db,
             dir,
             qa,
@@ -116,12 +173,13 @@ impl Runtime {
             startup: !qa && os::startup(None),
             dark: os::dark(),
             key: String::new(),
+            capture_hotkey_until: 0,
         }
     }
     fn state(&self) -> Value {
         let p = &self.db.profile.prefs;
         let t = &self.t;
-        let next = if t.blocked || p.muted || t.rest.is_some() {
+        let next = if self.error || t.blocked || p.muted || t.rest.is_some() {
             None
         } else {
             [
@@ -140,8 +198,8 @@ impl Runtime {
             .flatten()
             .min()
         };
-        json!({"cloud":self.cloud.state(),"profile":self.db.profile,"running":t.running,"current":t.current,"rest":t.rest,
- "through":self.through,"eyeNext":p.eyes&&next==Some(t.eye_remaining(p))&&!(p.pomo&&t.running&&next==Some(p.work*MIN-t.work)),"longNext":(t.cycles+1)%p.cycles==0,"hidden":t.rest.as_ref().is_some_and(|r|t.last.tick<r.hide_until),"remaining":t.rest.as_ref().map(|r|r.until-t.last.tick),"next":next,"blocked":t.blocked,"mini":self.mini,"ver":t.version,"history":self.history,
+        json!({"profile":self.db.profile,"running":t.running,"current":t.current,"rest":t.rest,
+ "through":self.through,"eyeNext":p.eyes&&next==Some(t.eye_remaining(p))&&!(p.pomo&&t.running&&next==Some(p.work*MIN-t.work)),"longNext":(t.cycles+1)%p.cycles==0,"hidden":rest_hidden(t),"remaining":t.rest.as_ref().map(|r|r.until-t.last.tick),"next":next,"blocked":t.blocked,"mini":self.mini,"ver":t.version,"history":self.history,
  "notice":self.notice,"failed":self.error,"saved":self.saved_ms,"dark":self.dark,"ru":os::russian(&p.lang),"startup":self.startup,"qa":self.qa})
     }
     fn save(
@@ -162,7 +220,42 @@ impl Runtime {
         self.error = false;
         Ok(())
     }
-    fn replace(&mut self, profile: Profile) -> Result<()> {
+    fn reserve_hotkey(&self, target: &str) -> Result<Option<Hotkey>> {
+        if self.qa {
+            return Ok(None);
+        }
+        let target = Hotkey::parse(target).ok_or_else(|| anyhow::anyhow!("hotkey"))?;
+        if Hotkey::parse(&self.key) == Some(target) {
+            return Ok(None);
+        }
+        ensure!(os::register_hotkey(target), "hotkey");
+        Ok(Some(target))
+    }
+    fn release_reservation(&mut self, reserved: Option<Hotkey>) {
+        if let Some(key) = reserved {
+            if !os::unregister_hotkey(key) {
+                self.notice = "hotkey".into();
+            }
+        }
+    }
+    fn finish_hotkey(&mut self, target: &str, reserved: Option<Hotkey>) {
+        if self.qa {
+            return;
+        }
+        let mut released = true;
+        if reserved.is_some() {
+            if let Some(old) = Hotkey::parse(&self.key) {
+                released = os::unregister_hotkey(old);
+            }
+        }
+        self.key = target.into();
+        if !released {
+            self.notice = "hotkey".into();
+        } else if self.notice == "hotkey" {
+            self.notice.clear();
+        }
+    }
+    fn replace(&mut self, mut profile: Profile) -> Result<()> {
         profile.validate()?;
         if let Some(c) = &self.t.current {
             ensure!(
@@ -174,12 +267,25 @@ impl Runtime {
             )
         }
         let old = self.db.profile.prefs.clone();
-        let p = &profile.prefs;
-        if !self.qa && old.hotkey != p.hotkey {
-            ensure!(os::hotkey(&self.key, &p.hotkey), "hotkey");
-            self.key = p.hotkey.clone();
+        let requested_hotkey = old.hotkey != profile.prefs.hotkey;
+        // The effective legacy chord and explicit spelling are equivalent.
+        // Keep canonical backup bytes and revision unchanged for a no-op.
+        if Hotkey::parse(&old.hotkey) == Hotkey::parse(&profile.prefs.hotkey) {
+            profile.prefs.hotkey.clone_from(&old.hotkey);
         }
-        self.save(None, Some(&profile), None)?;
+        let p = &profile.prefs;
+        let reserved = if requested_hotkey {
+            self.reserve_hotkey(&p.hotkey)?
+        } else {
+            None
+        };
+        if let Err(e) = self.save(None, Some(&profile), None) {
+            self.release_reservation(reserved);
+            return Err(e);
+        }
+        if requested_hotkey {
+            self.finish_hotkey(&p.hotkey, reserved);
+        }
         self.t.prefs_changed(&old, p);
         self.t.version += 1;
         Ok(())
@@ -203,6 +309,9 @@ impl Runtime {
                     | "mini"
                     | "reset"
                     | "ack"
+                    | "open"
+                    | "cancelImport"
+                    | "hotkeyCapture"
             )
         {
             anyhow::bail!("disk")
@@ -299,6 +408,7 @@ impl Runtime {
                 let _ = app.emit_to("main", "schedule", ());
             }
             "end" => {
+                ensure!(!rest_hidden(&self.t), "busy");
                 self.guard = None;
                 self.t.cancel();
                 self.save(None, None, None)?
@@ -314,33 +424,55 @@ impl Runtime {
                 self.startup = v
             }
             "ack" => self.notice.clear(),
+            "hotkeyCapture" => {
+                self.capture_hotkey_until = if d["enabled"] == true {
+                    self.t.last.tick + 60000
+                } else {
+                    0
+                };
+            }
             "export" => {
-                return Ok(serde_json::to_value(
-                    self.db.snapshot(String::new(), None)?,
-                )?)
+                let durable_only = self.error;
+                if !durable_only && self.t.current.is_some() {
+                    self.save(None, None, None)
+                        .map_err(|_| anyhow::anyhow!("disk"))?;
+                }
+                return Ok(json!({
+                    "backup": self.db.snapshot(String::new(), None)?,
+                    "durableOnly": durable_only
+                }));
             }
             "preview" => {
                 let backup: Backup = serde_json::from_value(d)?;
-                let meta = json!({"date":backup.created,"count":backup.sessions.len(),"subjects":backup.profile.subjects.len()});
-                self.pending = Some(backup);
+                let pending = PendingImport::new(backup, self.db.rev);
+                let backup = pending.backup();
+                let meta = json!({"date":backup.created,"count":backup.sessions.len(),"subjects":backup.profile.subjects.len(),"token":pending.token()});
+                self.pending = Some(pending);
                 return Ok(meta);
             }
-            "cloud" => {
-                let action = d["action"].as_str().unwrap_or_default();
-                if action == "restore" {
-                    ensure!(self.t.current.is_none() && self.t.rest.is_none(), "busy")
-                }
-                self.cloud
-                    .action(&self.db, action, d["id"].as_str().unwrap_or_default())?
-            }
             "restore" => {
-                ensure!(!self.cloud.busy(), "busy");
                 ensure!(self.t.current.is_none() && self.t.rest.is_none(), "busy");
-                let b = self
+                let token = d["token"].as_str().unwrap_or_default();
+                self.pending
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("stale"))?
+                    .validate(token, self.db.rev)?;
+                let target = self
                     .pending
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("invalid"))?;
-                self.db.restore(b)?;
+                    .as_ref()
+                    .unwrap()
+                    .backup()
+                    .profile
+                    .prefs
+                    .hotkey
+                    .clone();
+                let reserved = self.reserve_hotkey(&target)?;
+                let backup = self.pending.take().unwrap().into_backup();
+                if let Err(e) = self.db.restore(backup) {
+                    self.release_reservation(reserved);
+                    return Err(e);
+                }
+                self.finish_hotkey(&target, reserved);
                 self.history += 1;
                 let version = self.t.version;
                 self.t = Timer::new(os::sample());
@@ -348,7 +480,16 @@ impl Runtime {
                 self.t.blocked = self.db.profile.prefs.suppressed(self.t.last.wall);
                 self.notice = "restored".into();
             }
-            "cancelImport" => self.pending = None,
+            "cancelImport" => {
+                let token = d["token"].as_str().unwrap_or_default();
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.matches_token(token))
+                {
+                    self.pending = None;
+                }
+            }
             "exit" | "force" => {
                 self.guard = None;
                 if op == "exit" {
@@ -453,7 +594,7 @@ impl Runtime {
         os::mini_pos(&app, pos);
         if !self.qa {
             let key = &self.db.profile.prefs.hotkey;
-            if os::hotkey("", key) {
+            if Hotkey::parse(key).is_some_and(os::register_hotkey) {
                 self.key = key.clone()
             } else {
                 self.notice = "hotkey".into()
@@ -487,9 +628,18 @@ impl Runtime {
                 app.exit(0);
                 break;
             }
-            let keypress = os::key_pressed();
+            let keypress = os::key_pressed(Hotkey::parse(&self.key));
             if keypress {
-                let _ = self.command(&app, "through", Value::Null);
+                let capturing = self.capture_hotkey_until > self.t.last.tick
+                    && app
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_focused().unwrap_or(false));
+                if capturing {
+                    let _ = app.emit_to("main", "hotkey-captured", &self.key);
+                } else {
+                    self.capture_hotkey_until = 0;
+                    let _ = self.command(&app, "through", Value::Null);
+                }
             }
             let changed = req.is_some() || keypress;
             if let Some(req) = req {
@@ -501,26 +651,6 @@ impl Runtime {
                 });
                 if let Some(reply) = req.reply {
                     let _ = reply.send(result);
-                }
-            }
-            if self.cloud.poll(
-                &mut self.db,
-                self.t.current.is_none() && self.t.rest.is_none() && !self.error,
-                self.t.last.tick,
-            ) {
-                self.history += 1;
-                let version = self.t.version;
-                self.t = Timer::new(os::sample());
-                self.t.version = version + 1;
-                self.t.blocked = self.db.profile.prefs.suppressed(self.t.last.wall);
-                self.notice = "restored".into()
-            }
-            if self.notice == "restored" && !self.qa && self.key != self.db.profile.prefs.hotkey {
-                let target = &self.db.profile.prefs.hotkey;
-                if os::hotkey(&self.key, target) {
-                    self.key = target.clone()
-                } else {
-                    self.notice = "hotkey".into()
                 }
             }
             self.cover();
@@ -538,46 +668,15 @@ impl Runtime {
             if visible && os::click_through(&mini) != Some(self.through) {
                 let _ = mini.set_ignore_cursor_events(self.through);
             }
-            let menu = (
-                ru,
-                self.t.blocked,
-                p.eyes,
-                p.muted,
-                self.t.rest.is_some(),
-                self.mini,
-            );
+            let paused = self.error || self.t.rest.is_some() || scheduled_pause(&self.t, p);
+            let end_available = rest_end_available(&self.t);
+            let menu = (ru, paused, p.eyes, p.muted, end_available, self.mini);
             if Some(menu) != old_menu {
-                tray(
-                    &app,
-                    ru,
-                    self.t.blocked,
-                    p,
-                    self.t.rest.is_some(),
-                    self.mini,
-                );
+                tray(&app, ru, paused, p, end_available, self.mini);
                 old_menu = Some(menu)
             }
             if changed || previous != self.t.version || self.t.last.tick - last_emit >= 1000 {
-                let minutes = (self.t.eye_remaining(p) + MIN - 1) / MIN;
-                let tip = if p.muted || !p.eyes {
-                    if ru {
-                        "Защита глаз выключена"
-                    } else {
-                        "Eye protection off"
-                    }
-                    .into()
-                } else if self.t.blocked {
-                    if ru {
-                        "Без перерывов по расписанию"
-                    } else {
-                        "Scheduled exception"
-                    }
-                    .into()
-                } else if ru {
-                    format!("Защита глаз включена · отдых через {minutes} мин")
-                } else {
-                    format!("Eye protection on · break in {minutes} min")
-                };
+                let tip = tray_tip(&self.t, p, ru, self.error);
                 if tip != old_tip {
                     if let Some(tray) = app.tray_by_id("clock") {
                         let _ = tray.set_tooltip(Some(&tip));
@@ -596,5 +695,123 @@ impl Runtime {
                 last_emit = self.t.last.tick;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+    fn timer() -> Timer {
+        Timer::new(Sample {
+            tick: 1000,
+            elapsed: 1000,
+            wall: chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00+00:00").unwrap(),
+            idle: 0,
+            asleep: false,
+            zone: "test".into(),
+        })
+    }
+
+    fn rest(t: &mut Timer, pomo: bool, long: bool, hidden: bool) {
+        t.rest = Some(Rest {
+            id: id(),
+            eye: !pomo,
+            pomo,
+            long,
+            until: t.last.tick + 20000,
+            eye_until: if pomo { 0 } else { t.last.tick + 20000 },
+            pomo_until: if pomo { t.last.tick + 20000 } else { 0 },
+            hide_until: if hidden { t.last.tick + 5000 } else { 0 },
+            from_work: false,
+        });
+    }
+
+    #[test]
+    fn tray_describes_current_rest_in_both_languages() {
+        let mut t = timer();
+        let p = Prefs::default();
+        assert_eq!(
+            tray_tip(&t, &p, false, false),
+            "Eye protection on — break in 20 min"
+        );
+        rest(&mut t, false, false, false);
+        assert_eq!(
+            tray_tip(&t, &p, true, false),
+            "Отдых для глаз — осталось 00:20"
+        );
+        assert_eq!(
+            tray_tip(&t, &p, false, false),
+            "Eye break — 00:20 remaining"
+        );
+        let p = Prefs { eyes: false, ..p };
+        rest(&mut t, true, false, false);
+        assert_eq!(tray_tip(&t, &p, false, false), "Break — 00:20 remaining");
+        rest(&mut t, true, true, false);
+        assert_eq!(
+            tray_tip(&t, &p, true, false),
+            "Длинный перерыв — осталось 00:20"
+        );
+        t.last.tick += 19501;
+        assert_eq!(
+            tray_tip(&t, &p, false, false),
+            "Long break — 00:01 remaining"
+        );
+    }
+
+    #[test]
+    fn tray_failure_precedes_rest_and_off_and_uses_localized_status() {
+        let mut t = timer();
+        let p = Prefs::default();
+        t.blocked = true;
+        assert_eq!(tray_tip(&t, &p, false, false), "Scheduled exception");
+        let p = Prefs { muted: true, ..p };
+        assert_eq!(tray_tip(&t, &p, true, false), "Защита глаз выключена");
+        rest(&mut t, false, false, false);
+        assert_eq!(
+            tray_tip(&t, &p, false, true),
+            "Saving stopped — open CarbonClock"
+        );
+        assert_eq!(
+            tray_tip(&t, &p, true, true),
+            "Сохранение приостановлено — откройте CarbonClock"
+        );
+    }
+
+    #[test]
+    fn scheduled_status_requires_an_enabled_reminder() {
+        let mut t = timer();
+        t.blocked = true;
+        let mut p = Prefs {
+            eyes: false,
+            ..Prefs::default()
+        };
+        assert!(!scheduled_pause(&t, &p));
+        assert_eq!(tray_tip(&t, &p, false, false), "Eye protection off");
+        p.pomo = true;
+        assert!(scheduled_pause(&t, &p));
+        assert_eq!(tray_tip(&t, &p, false, false), "Scheduled exception");
+        p.muted = true;
+        assert!(!scheduled_pause(&t, &p));
+        assert_eq!(tray_tip(&t, &p, false, false), "Eye protection off");
+    }
+
+    #[test]
+    fn hidden_rest_gates_manual_finish_until_deadline() {
+        let mut t = timer();
+        assert!(!rest_hidden(&t));
+        assert!(!rest_end_available(&t));
+        rest(&mut t, false, false, true);
+        assert!(rest_hidden(&t));
+        assert!(!rest_end_available(&t));
+        t.last.tick += 4999;
+        assert!(rest_hidden(&t));
+        assert!(!rest_end_available(&t));
+        t.last.tick += 1;
+        assert!(!rest_hidden(&t));
+        assert!(rest_end_available(&t));
+        t.cancel();
+        assert!(!rest_end_available(&t));
+        rest(&mut t, true, false, false);
+        assert!(rest_end_available(&t));
     }
 }

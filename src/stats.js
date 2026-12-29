@@ -51,6 +51,21 @@ export function aggregate(sessions, filter, from, to, day) {
   }
   return { rows, days, detail, total };
 }
+// The completed history doesn't change on timer ticks. Merge its cached result
+// with just the current activity rather than scanning every prior session again.
+export function combineAggregates(first, second) {
+  function merge(a, b) {
+    const out = new Map(a);
+    for (const [key, value] of b) out.set(key, (out.get(key) || 0) + value);
+    return out;
+  }
+  return {
+    rows: merge(first.rows, second.rows),
+    days: merge(first.days, second.days),
+    detail: [...first.detail, ...second.detail],
+    total: first.total + second.total,
+  };
+}
 // Baseline uses all activities so filtering cannot change the meaning of a color.
 export function quartiles(totals) {
   const values = totals.filter((x) => x > 0).sort((a, b) => a - b);

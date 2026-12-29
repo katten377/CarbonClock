@@ -15,9 +15,16 @@
     type Session,
   } from "./lib";
   import Icon from "./Icon.svelte";
+  import { hotkeyLabel, miniHotkeyParts } from "./hotkey";
   import Timer from "./Timer.svelte";
   import Stats from "./Stats.svelte";
   import Settings from "./Settings.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import {
+    askConfirmation,
+    cancelConfirmation,
+    confirmation,
+  } from "./confirmation";
   let tab = $state(0),
     loaded = -1;
   let period = $state("week");
@@ -51,7 +58,11 @@
     if (mini) document.documentElement.classList.add("mini");
     const listeners = [
       listen<View>("clock", (e) => apply(e.payload)),
+      listen<string>("command-error", (e) => {
+        if (!mini) error.set(e.payload);
+      }),
       listen("schedule", () => {
+        cancelConfirmation();
         section = "schedule";
         tab = 2;
         setTimeout(() => {
@@ -68,17 +79,27 @@
   let active = $derived(
     $clock?.profile.subjects.find(
       (s) =>
-        s.id === ($clock?.current?.subject || $clock?.profile.prefs.selected),
+        s.id === ($clock?.current?.subject || $clock?.profile.prefs.selected) &&
+        !s.archived,
     ) ?? $clock?.profile.subjects.find((s) => !s.archived),
   );
   let menu = $state(false);
-  function miniAction(op: string) {
+  async function miniAction(op: string) {
     menu = false;
-    cmd(op, { ver: $clock.ver, id: active?.id });
+    const timed = ["start", "pause", "resume", "stop"].includes(op);
+    if (
+      (await cmd(op, timed ? { ver: $clock.ver, id: active?.id } : null)) !==
+      undefined
+    )
+      error.set("");
   }
   $effect(() => {
     if (!$clock?.mini || $clock.through) menu = false;
   });
+  let noticeCode = $derived(
+    $clock?.failed ? "disk" : $error || $clock?.notice || "",
+  );
+  let isError = $derived(!["restored", "recovered"].includes(noticeCode));
   let message = $derived(
     (
       {
@@ -91,8 +112,8 @@
           "End your session or break first",
         ),
         hotkey: $lang(
-          "Сочетание занято. Выберите другую клавишу",
-          "Shortcut unavailable. Choose another key",
+          "Сочетание занято или недоступно. Выберите другое",
+          "Shortcut unavailable. Choose another combination",
         ),
         startup: $lang(
           "Не удалось изменить автозапуск",
@@ -104,9 +125,20 @@
         ),
         restored: $lang("Копия восстановлена", "Backup restored"),
         disk: $lang("Не удалось записать данные", "Could not save data"),
+        changed: $lang(
+          "Данные изменились. Повторите действие",
+          "Data changed. Try again",
+        ),
+        invalidValue: $lang(
+          "Проверьте введённое значение",
+          "Check the entered value",
+        ),
+        stopped: $lang(
+          "Не удалось связаться с CarbonClock",
+          "Could not connect to CarbonClock",
+        ),
       } as Record<string, string>
-    )[$error || $clock?.notice] ||
-      $lang("Не удалось выполнить действие", "Action failed"),
+    )[noticeCode] || $lang("Не удалось выполнить действие", "Action failed"),
   );
   function dismiss() {
     error.set("");
@@ -114,6 +146,10 @@
   }
   function shortcut(e: KeyboardEvent) {
     if (e.ctrlKey && ["1", "2", "3"].includes(e.key)) {
+      if ($confirmation || document.querySelector("dialog[open]")) {
+        e.preventDefault();
+        return;
+      }
       tab = Number(e.key) - 1;
       e.preventDefault();
     }
@@ -144,7 +180,7 @@
     )}
     <main class="floating" style:--opacity={$clock.profile.prefs.opacity + "%"}>
       {#if menu && !pass}
-        {#each [["back", "back", $lang("Назад", "Back")], ["open", "expand", $lang("Открыть CarbonClock", "Open CarbonClock")], ["stop", "stop", $lang("Завершить", "Finish")], ["through", "pointer", $lang("Пропускать клики", "Click through") + " · Ctrl+Alt+" + $clock.profile.prefs.hotkey], ["mini", "close", $lang("Скрыть", "Hide")]] as item}
+        {#each [["back", "back", $lang("Назад", "Back")], ["open", "expand", $lang("Открыть CarbonClock", "Open CarbonClock")], ["stop", "stop", $lang("Завершить", "Finish")], ["through", "pointer", $lang("Пропускать клики", "Click through") + " · " + hotkeyLabel($clock.profile.prefs.hotkey)], ["mini", "close", $lang("Скрыть", "Hide")]] as item}
           <button
             class="mini-key"
             title={item[2]}
@@ -159,19 +195,25 @@
       {:else}
         <button
           class="drag"
-          title={active?.name || "CarbonClock"}
+          title={$error || $clock.failed
+            ? message
+            : active?.name || "CarbonClock"}
           onmousedown={(e) => {
             if (e.button === 0) getCurrentWindow().startDragging();
           }}
         >
-          {#if $clock.profile.prefs.title && active && $clock.current}<span>
+          {#if $error || $clock.failed}
+            <span class="mini-status" role="alert" title={message}>
+              <Icon name="warning" size={12} /><span>{message}</span>
+            </span>
+          {:else if $clock.profile.prefs.title && active && $clock.current}<span>
               {active.name}
             </span>{/if}
           <b class="digits">{duration(sum($clock.current))}</b>
         </button>
-        {#if pass}<span class="pass-hint">
-            <Icon name="pointer" size={15} /><small>
-              Ctrl Alt {$clock.profile.prefs.hotkey}
+        {#if pass}<span class="pass-hint" title={hotkeyLabel($clock.profile.prefs.hotkey)}>
+            <Icon name="pointer" size={15} /><small aria-label={hotkeyLabel($clock.profile.prefs.hotkey)}>
+              {#each miniHotkeyParts($clock.profile.prefs.hotkey) as part, i}{#if i}+<wbr />{/if}{part}{/each}
             </small>
           </span>
         {:else}
@@ -217,31 +259,57 @@
       </button>
     </header>
     {#if $clock.failed}
-      <div class="banner" role="alert">
-        {$lang("Запись остановлена. Сохранено", "Saving stopped. Saved")}
-        {duration($clock.saved)} (+{duration(
-          Math.max(0, sum($clock.current) - $clock.saved),
-        )})<button onclick={() => cmd("retry")}>
-          {$lang("Повторить", "Retry")}
-        </button><button
-          onclick={() => {
-            if (
-              confirm(
-                $lang(
-                  "Выйти с потерей несохранённого времени?",
-                  "Exit and lose unsaved time?",
-                ),
-              )
-            )
-              cmd("force");
-          }}
-        >
-          {$lang("Выйти", "Exit")}
-        </button>
+      <div class="banner notice-banner notice-error" role="alert">
+        <div class="notice-content">
+          <Icon name="warning" size={18} />
+          <span>
+            {$lang("Запись остановлена. Сохранено", "Saving stopped. Saved")}
+            {duration($clock.saved)} (+{duration(
+              Math.max(0, sum($clock.current) - $clock.saved),
+            )})
+          </span>
+        </div>
+        <div class="actions">
+          <button onclick={() => cmd("retry")}>
+            {$lang("Повторить", "Retry")}
+          </button>
+          <button
+            onclick={async () => {
+              if (
+                await askConfirmation({
+                  title: $lang("Выйти из CarbonClock?", "Exit CarbonClock?"),
+                  message: $lang(
+                    "Несохранённое время будет потеряно. Можно отменить выход и ещё раз попробовать сохранить данные.",
+                    "Unsaved time will be lost. You can cancel and try saving again.",
+                  ),
+                  accept: $lang("Выйти", "Exit"),
+                  cancel: $lang("Отмена", "Cancel"),
+                })
+              ) {
+                if ($clock.failed) await cmd("force");
+              }
+            }}
+          >
+            {$lang("Выйти", "Exit")}
+          </button>
+        </div>
       </div>
     {:else if $error || $clock.notice}
-      <div class="banner" role="status">
-        {message}<button
+      <div
+        class={["banner", "notice-banner", { "notice-error": isError }]}
+        role={isError ? "alert" : "status"}
+      >
+        <div class="notice-content">
+          <Icon
+            name={isError
+              ? "warning"
+              : noticeCode === "restored"
+                ? "check"
+                : "info"}
+            size={18}
+          /><span>{message}</span>
+        </div>
+        <button
           class="plain icon"
           aria-label={$lang("Закрыть", "Close")}
           onclick={dismiss}
@@ -255,4 +323,11 @@
         bind:filter
       />{:else}<Settings {section} />{/if}
   {/if}
-{:else if $error}<p role="alert">{message}</p>{/if}
+{:else if $error}
+  <div class="banner notice-banner notice-error" role="alert">
+    <div class="notice-content">
+      <Icon name="warning" /><span>{message}</span>
+    </div>
+  </div>
+{/if}
+{#if !mini}<ConfirmDialog />{/if}
