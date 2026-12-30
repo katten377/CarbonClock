@@ -556,8 +556,11 @@
           </button>
           <button
             type="button"
-            disabled={v.current?.subject === draft.id}
-            onclick={() => save({ ...draft, archived: !draft.archived })}
+            disabled={v.current?.subject === draft.id || !draft.name.trim()}
+            onclick={() => {
+              if (modal.querySelector("form")?.reportValidity())
+                save({ ...draft, daily, weekly, name: draft.name.trim(), archived: !draft.archived });
+            }}
           >
             {draft.archived
               ? $lang("Вернуть", "Unarchive")

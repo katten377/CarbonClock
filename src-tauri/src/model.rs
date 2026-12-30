@@ -496,19 +496,22 @@ impl Timer {
             self.eye = 0
         }
         if let Some(r) = self.rest.as_mut() {
+            let old_cover = (r.eye, r.pomo, r.hide_until, r.until);
             if !p.pomo {
                 r.pomo = false
             }
             if !p.eyes {
                 r.eye = false;
-                r.hide_until = 0
             }
+            r.hide_until = if r.eye && !p.show_end { r.eye_until } else { 0 };
             let deadline =
                 (if r.eye { r.eye_until } else { 0 }).max(if r.pomo { r.pomo_until } else { 0 });
             if deadline != r.until {
                 r.until = deadline;
+                r.from_work = false;
+            }
+            if old_cover != (r.eye, r.pomo, r.hide_until, r.until) {
                 r.id = id();
-                r.from_work = false
             }
             if !r.pomo && !r.eye {
                 self.cancel()
@@ -540,8 +543,7 @@ impl Timer {
             || !(0..=10000).contains(&dt)
             || s.asleep
             || self.last.asleep;
-        let jump = (s.wall.timestamp_millis() - self.last.wall.timestamp_millis() - dt).abs()
-            > 1000
+        let jump = (s.wall.timestamp_millis() - self.anchor.timestamp_millis() - dt).abs() > 1000
             || s.wall.offset() != self.last.wall.offset()
             || s.zone != self.last.zone;
         if discontinuity {
@@ -575,8 +577,15 @@ impl Timer {
         self.last = s;
         let finished = self.work >= p.work * MIN && p.pomo && !suppressed && working;
         if finished {
-            self.cycles += 1;
-            self.work = 0
+            // A wall-clock correction must not consume a completed monotonic interval
+            // without its break. Defer until a stable sample unless the user pauses
+            // or enters a scheduled exception.
+            if jump && !command_pause && !p.suppressed(self.last.wall) {
+                self.work = p.work * MIN;
+            } else {
+                self.cycles += 1;
+                self.work = 0;
+            }
         }
         self.apply_rule(p);
         if self.blocked || p.muted || suppressed || jump {

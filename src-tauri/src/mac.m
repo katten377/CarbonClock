@@ -4,6 +4,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <time.h>
 #import <unistd.h>
+#include <string.h>
 
 extern void cc_event(int);
 extern void cc_hotkey(int32_t);
@@ -123,16 +124,33 @@ int cc_autostart(int enable) {
     });
     return result;
 }
-char *cc_file(bool save) {
+typedef void (^CCFileDone)(char *);
+typedef void (^CCFilePresenter)(CCFileDone);
+// The caller is a blocking IPC worker. Do not hold the serial main queue
+// inside runModal: the timer and tray also synchronously use that queue.
+static char *cc_wait_file(CCFilePresenter present) {
+    if(NSThread.isMainThread)return NULL;
     __block char *path=NULL;
-    onMain(^{
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        present(^(char *p){
+            path=p;
+            dispatch_semaphore_signal(done);
+        });
+    });
+    dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+    return path;
+}
+char *cc_file(bool save) {
+    return cc_wait_file(^(CCFileDone finish){
         NSSavePanel *panel=save?[NSSavePanel savePanel]:[NSOpenPanel openPanel];
         panel.allowedContentTypes=@[UTTypeJSON];
         if(save)panel.nameFieldStringValue=@"CarbonClock.json";
-        if([panel runModal]==NSModalResponseOK && [panel.URL.pathExtension.lowercaseString isEqual:@"json"])
-            path=strdup(panel.URL.fileSystemRepresentation);
+        [panel beginWithCompletionHandler:^(NSModalResponse reply){
+            finish(reply==NSModalResponseOK && [panel.URL.pathExtension.lowercaseString isEqual:@"json"]
+                   ? strdup(panel.URL.fileSystemRepresentation) : NULL);
+        }];
     });
-    return path;
 }
 typedef struct {double x,y;} CCPlacement;
 void cc_position(bool read,CCPlacement *p) {

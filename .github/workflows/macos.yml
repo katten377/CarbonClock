@@ -40,6 +40,10 @@ jobs:
           rustup default stable
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
           clang -fobjc-arc -fblocks -fsyntax-only src-tauri/src/mac.m
+      - name: Verify native asynchronous file chooser liveness
+        run: |
+          clang -mmacosx-version-min=13.0 -fobjc-arc -fblocks tests/mac-file-liveness.m -o "$RUNNER_TEMP/mac-file-liveness" -framework AppKit -framework Carbon -framework ServiceManagement -framework UniformTypeIdentifiers -framework CoreGraphics -framework Foundation
+          "$RUNNER_TEMP/mac-file-liveness"
       - uses: actions/cache@v4
         with:
           path: |
@@ -61,6 +65,9 @@ jobs:
           lipo "$exe" -archs
           lipo "$exe" -verify_arch arm64 x86_64
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = dev.katten377.carbonclock
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 13.0
           vtool -show-build "$exe"
           mkdir -p "$app/Contents/Resources"
           for notice in LICENSE NOTICE.md THIRD_PARTY.md; do

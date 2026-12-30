@@ -16,6 +16,8 @@ jobs:
       - run: rustup default stable-x86_64-pc-windows-msvc
       - run: ./scripts/build.ps1
         shell: pwsh
+      - run: node tests/ui-regression.mjs
+      - run: node tests/css-compat.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: CarbonClock-Windows

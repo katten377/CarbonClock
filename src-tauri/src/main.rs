@@ -5,6 +5,7 @@ mod cover;
 #[path = "mac_cover.rs"]
 mod cover;
 mod db;
+mod file_op;
 mod model;
 #[cfg(test)]
 mod path_audit;
@@ -16,13 +17,20 @@ mod platform;
 mod runtime;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timer_ultra_tests;
 use runtime::*;
 use serde_json::Value;
-use std::{path::PathBuf, sync::mpsc};
+use std::{
+    path::PathBuf,
+    sync::{atomic::AtomicBool, mpsc},
+};
 use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, WindowEvent,
 };
+
+static FILE_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn request(app: &AppHandle, op: String, data: Payload) -> Result<Reply, String> {
     let (tx, rx) = mpsc::channel();
@@ -59,6 +67,11 @@ async fn dispatch(
     let from_mini = window.label() == "mini";
     let relay = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _file = if matches!(op.as_str(), "export" | "import") {
+            Some(file_op::FileOpGuard::acquire(&FILE_OP_ACTIVE)?)
+        } else {
+            None
+        };
         if op == "export" {
             let Some(path) = platform::file(true) else {
                 return Ok(Value::Null);

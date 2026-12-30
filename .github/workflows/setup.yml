@@ -16,39 +16,130 @@ jobs:
       - run: rustup default stable-x86_64-pc-windows-msvc
       - run: ./scripts/build.ps1
         shell: pwsh
-      - name: Compile current installer, install, upgrade and uninstall
+      - run: node tests/ui-regression.mjs
+      - run: node tests/css-compat.mjs
+      - name: Compile current installer, test published 1.0.1 upgrade and uninstall
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $name = "CarbonClock-$version-win-x64"
           $payload = (Resolve-Path "out/$name").Path
+          $zipPath = (Resolve-Path "out/$name.zip").Path
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $compiler)) {choco install innosetup --version=6.4.3 -y --no-progress}
           & $compiler "/DAppVer=$version" "/DPayload=$payload" scripts/setup.iss
           if ($LASTEXITCODE) {throw 'Compiler failed'}
+          $setupPath = (Resolve-Path "out/$name-setup.exe").Path
+          $setupVersion = (Get-Item $setupPath).VersionInfo
+          if ($setupVersion.ProductVersion.Trim() -ne $version -or $setupVersion.FileVersion.Trim() -ne "$version.0") {throw 'Setup version'}
+          $source = (git rev-parse HEAD).Trim()
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($source -ne $env:GITHUB_SHA) {throw 'Incorrect checkout'}
+          # Compare the portable ZIP with the exact staging payload passed to Inno Setup.
+          $files = @(Get-ChildItem -LiteralPath $payload -File -Recurse)
+          $expected = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+          foreach ($file in $files) {
+            $rel = [IO.Path]::GetRelativePath($payload,$file.FullName).Replace('\','/')
+            $expected.Add("$name/$rel",(Get-FileHash $file.FullName).Hash)
+          }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            if ($archive.Entries.Count -ne $expected.Count) {throw 'ZIP entry count'}
+            foreach ($entry in $archive.Entries) {
+              if (!$expected.ContainsKey($entry.FullName)) {throw "Unexpected ZIP entry $($entry.FullName)"}
+              $stream = $entry.Open()
+              try { $hash = (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
+              if ($hash -ne $expected[$entry.FullName]) {throw "ZIP payload differs: $($entry.FullName)"}
+              [void]$expected.Remove($entry.FullName)
+            }
+            if ($expected.Count) {throw 'Missing ZIP entries'}
+          } finally { $archive.Dispose() }
           $dir = "$env:LOCALAPPDATA\Programs\CarbonClock"
           $data = "$env:LOCALAPPDATA\CarbonClock"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (!(Test-Path $key)) {New-Item -Path $key | Out-Null}
+          if ((Test-Path $dir) -or (Test-Path $data) -or ((Get-Item $key).GetValueNames() -contains 'CarbonClock')) {throw 'Expected clean disposable runner'}
           New-Item -Type Directory $data | Out-Null
           Set-Content "$data\test.txt" 'preserve'
-          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-          New-Item -Path $key -Force | Out-Null
+          $profileHash = (Get-FileHash "$data\test.txt").Hash
+          function Assert-Profile {
+            if ((Get-FileHash "$data\test.txt").Hash -ne $profileHash) {throw 'Profile lost or changed'}
+          }
+          # Real upgrade regression: use the exact previous published installer; no floating latest URL.
+          $old = Join-Path $env:RUNNER_TEMP 'CarbonClock-1.0.1-win-x64-setup.exe'
+          $oldHash = '6FE34D892E48DDD573F59C332D10C0AAEA46749795ABED6D5846EF5FCAD93030'
+          Invoke-WebRequest 'https://github.com/katten377/CarbonClock/releases/download/v1.0.1/CarbonClock-1.0.1-win-x64-setup.exe' -OutFile $old -MaximumRetryCount 3 -RetryIntervalSec 3
+          if ((Get-FileHash $old).Hash -ne $oldHash) {throw 'Previous installer digest differs'}
+          $proc = Start-Process $old -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=russian' -PassThru -Wait -WindowStyle Hidden
+          if ($proc.ExitCode -or (Get-Item "$dir\CarbonClock.exe").VersionInfo.ProductVersion -ne '1.0.1') {throw 'Previous version installation failed'}
+          Assert-Profile
+          if ((Get-Item $key).GetValueNames() -contains 'CarbonClock') {throw 'Old installer enabled autostart unexpectedly'}
+          # Launch real installed binary with a disposable QA SQLite profile; never the normal application profile.
+          $smokeRoot = Join-Path $env:RUNNER_TEMP ("CarbonClock-smoke-"+[guid]::NewGuid().ToString('N'))
+          New-Item -Type Directory $smokeRoot | Out-Null
+          $qaDb = Join-Path $smokeRoot 'CarbonClock-QA\clock.sqlite'
+          function Test-InstalledApp {
+            param([string]$ExpectedVersion)
+            $oldTemp = $env:TEMP; $oldTmp = $env:TMP; $proc = $null
+            try {
+              if ((Get-Item "$dir\CarbonClock.exe").VersionInfo.ProductVersion -ne $ExpectedVersion) {throw "Unexpected app version $ExpectedVersion"}
+              $env:TEMP = $smokeRoot; $env:TMP = $smokeRoot
+              $proc = Start-Process "$dir\CarbonClock.exe" -ArgumentList '--qa','--tray' -PassThru -WindowStyle Hidden
+              $deadline = (Get-Date).AddSeconds(30)
+              do {
+                Start-Sleep -Milliseconds 500
+                $proc.Refresh()
+                if ($proc.HasExited) {throw "Installed $ExpectedVersion exited: $($proc.ExitCode)"}
+                $ready = (Test-Path $qaDb) -and (Get-Item $qaDb).Length -gt 0 -and (Test-Path "$qaDb-wal")
+              } until ($ready -or (Get-Date) -ge $deadline)
+              if (!$ready) {throw "Installed $ExpectedVersion failed QA SQLite startup"}
+              Start-Sleep -Seconds 5
+              $proc.Refresh()
+              if ($proc.HasExited) {throw "Installed $ExpectedVersion exited: $($proc.ExitCode)"}
+              Write-Host "Installed $ExpectedVersion started with isolated QA SQLite profile"
+            } finally {
+              if ($proc) {
+                $proc.Refresh()
+                if (!$proc.HasExited) {Stop-Process -Id $proc.Id -Force; $proc.WaitForExit()}
+              }
+              $env:TEMP = $oldTemp; $env:TMP = $oldTmp
+            }
+          }
+          Test-InstalledApp '1.0.1'
+          # An existing portable startup command must be migrated during the real upgrade.
+          $startup = '"'+$dir+'\CarbonClock.exe" --tray'
           Set-ItemProperty $key CarbonClock '"C:\Portable\CarbonClock.exe" --tray'
           foreach ($lang in 'russian','english') {
-            $proc = Start-Process "out\$name-setup.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=$lang" -PassThru -Wait -WindowStyle Hidden
+            if ($lang -eq 'english') {Remove-ItemProperty -LiteralPath $key -Name CarbonClock}
+            $proc = Start-Process $setupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=$lang" -PassThru -Wait -WindowStyle Hidden
             if ($proc.ExitCode) {throw "Install failed $($proc.ExitCode)"}
-            foreach ($file in Get-ChildItem $payload -File -Recurse) {
-              $rel = [IO.Path]::GetRelativePath((Resolve-Path $payload).Path,$file.FullName)
+            foreach ($file in $files) {
+              $rel = [IO.Path]::GetRelativePath($payload,$file.FullName)
               if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash "$dir\$rel").Hash) {throw $rel}
             }
-            if ((Get-ItemPropertyValue $key CarbonClock) -ne ('"'+$dir+'\CarbonClock.exe" --tray')) {throw 'Autostart'}
+            Assert-Profile
+            if ($lang -eq 'russian') {
+              if ((Get-ItemPropertyValue $key CarbonClock) -ne $startup) {throw 'Autostart migration'}
+              Test-InstalledApp $version
+            } elseif ((Get-Item $key).GetValueNames() -contains 'CarbonClock') {throw 'Reinstall enabled disabled autostart'}
           }
           $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'CarbonClock.lnk'
           if (!(Test-Path $link)) {throw 'Missing shortcut'}
+          # Verify uninstaller removes only its owned startup command and preserves the profile.
+          Set-ItemProperty $key CarbonClock $startup
           $proc = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait -WindowStyle Hidden
           if ($proc.ExitCode -or (Test-Path "$dir\CarbonClock.exe") -or (Test-Path $link)) {throw 'Uninstall failed'}
-          if ((Get-Content "$data\test.txt") -ne 'preserve') {throw 'Profile lost'}
+          Assert-Profile
           if ((Get-Item $key).GetValueNames() -contains 'CarbonClock') {throw 'Stale autostart'}
+          # Publish the tested installer and this exact same-build ZIP together, with verifiable provenance.
+          @($zipPath,$setupPath) | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_).Hash.ToLowerInvariant(),(Split-Path $_ -Leaf) } | Set-Content 'out/CarbonClock-Windows-SHA256SUMS.txt' -Encoding utf8NoBOM
+          @("application_source=$source","application_tree=$tree","packaging_workflow=$env:GITHUB_SHA","payload_exe_sha256=$((Get-FileHash "$payload/CarbonClock.exe").Hash.ToLowerInvariant())","previous_setup_sha256=$($oldHash.ToLowerInvariant())") | Set-Content 'out/CarbonClock-Windows-build.txt' -Encoding utf8NoBOM
       - uses: actions/upload-artifact@v4
         with:
           name: CarbonClock-setup
-          path: out/*-setup.exe
+          path: |
+            out/*-win-x64-setup.exe
+            out/*-win-x64.zip
+            out/CarbonClock-Windows-SHA256SUMS.txt
+            out/CarbonClock-Windows-build.txt
+          if-no-files-found: error

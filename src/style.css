@@ -1227,3 +1227,75 @@ button.danger-confirm:hover:enabled {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+
+/* Ventura 13.0's WKWebView predates Safari 16.4 color-mix(). Keep the same
+   sRGB blends and mini transparency using alpha compositing on older engines. */
+@supports not (color: color-mix(in srgb, black, white)) {
+  :root {
+    --legacy-accent: 245 228 76;
+    --legacy-deep: 21 22 25;
+    --legacy-raised: 32 35 40;
+    --legacy-edge: 119 126 136;
+    --legacy-error: 255 165 161;
+    --legacy-input-border: #575c64;
+    --legacy-confirm-border: #72575a;
+    --legacy-danger-border: #8d6667;
+  }
+  :root[data-accent="steel"] { --legacy-accent: 141 188 233; }
+  :root[data-accent="brick"] { --legacy-accent: 240 160 141; }
+  :root[data-accent="mint"] { --legacy-accent: 154 213 204; }
+  :root[data-accent="mist"] { --legacy-accent: 184 154 231; }
+  :root[data-theme="light"] {
+    --legacy-accent: 116 86 29;
+    --legacy-deep: 242 243 240;
+    --legacy-raised: 232 234 230;
+    --legacy-edge: 119 126 120;
+    --legacy-error: 164 48 56;
+    --legacy-input-border: #9da39d;
+    --legacy-confirm-border: #bf9d9c;
+    --legacy-danger-border: #b98889;
+  }
+  :root[data-theme="light"][data-accent="steel"] { --legacy-accent: 49 92 126; }
+  :root[data-theme="light"][data-accent="brick"] { --legacy-accent: 141 63 55; }
+  :root[data-theme="light"][data-accent="mint"] { --legacy-accent: 40 102 94; }
+  :root[data-theme="light"][data-accent="mist"] { --legacy-accent: 100 78 122; }
+  input, select { border-color: var(--legacy-input-border); }
+  button.primary:hover:enabled {
+    background: linear-gradient(rgb(var(--legacy-accent) / 87%), rgb(var(--legacy-accent) / 87%)), var(--text);
+  }
+  .active, button.active:hover:enabled { background: rgb(var(--legacy-accent) / 11%); }
+  nav button.chosen {
+    background: linear-gradient(rgb(var(--legacy-accent) / 11%), rgb(var(--legacy-accent) / 11%)), var(--deep);
+  }
+  .subject.selected {
+    background: linear-gradient(rgb(var(--legacy-accent) / 5%), rgb(var(--legacy-accent) / 5%)), var(--deep);
+  }
+  [data-level] {
+    background: linear-gradient(rgb(var(--legacy-accent) / var(--amount)), rgb(var(--legacy-accent) / var(--amount))), var(--line);
+  }
+  .floating {
+    background: rgb(var(--legacy-deep) / var(--opacity));
+    border: 1px solid rgb(var(--legacy-edge) / calc(var(--opacity) * 0.29));
+  }
+  .mini-key { background: rgb(var(--legacy-raised) / var(--opacity)); }
+  .confirm-symbol {
+    background: linear-gradient(rgb(var(--legacy-error) / 10%), rgb(var(--legacy-error) / 10%)), var(--bg);
+    border: 1px solid var(--legacy-confirm-border);
+  }
+  button.danger-confirm {
+    background: linear-gradient(rgb(var(--legacy-error) / 11%), rgb(var(--legacy-error) / 11%)), var(--raised);
+    border-color: var(--legacy-danger-border);
+  }
+  button.danger-confirm:hover:enabled {
+    background: linear-gradient(rgb(var(--legacy-error) / 20%), rgb(var(--legacy-error) / 20%)), var(--raised);
+  }
+  .notice-banner, .notice-inline {
+    background: linear-gradient(rgb(var(--legacy-accent) / 4%), rgb(var(--legacy-accent) / 4%)), var(--raised);
+  }
+  .notice-error {
+    background: linear-gradient(rgb(var(--legacy-error) / 5%), rgb(var(--legacy-error) / 5%)), var(--raised);
+  }
+  @media (forced-colors: active) {
+    .confirm-symbol, button.danger-confirm { border: 1px solid CanvasText; }
+  }
+}

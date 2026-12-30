@@ -470,7 +470,10 @@ impl Runtime {
                 let backup = self.pending.take().unwrap().into_backup();
                 if let Err(e) = self.db.restore(backup) {
                     self.release_reservation(reserved);
-                    return Err(e);
+                    if e.to_string() == "stale" {
+                        return Err(e);
+                    }
+                    return Err(e.context("disk"));
                 }
                 self.finish_hotkey(&target, reserved);
                 self.history += 1;
@@ -497,6 +500,7 @@ impl Runtime {
                     let closed = self.t.stop(false);
                     if self.save(closed.as_ref(), None, None).is_err() {
                         self.t = before;
+                        self.t.cancel();
                         self.t.pause();
                         show(app);
                         anyhow::bail!("disk")
@@ -578,6 +582,11 @@ impl Runtime {
         }
     }
     fn cover(&mut self) {
+        if self.error {
+            self.guard = None;
+            self.t.cancel();
+            return;
+        }
         let Some(r) = self.t.rest.as_ref() else {
             self.guard = None;
             return;

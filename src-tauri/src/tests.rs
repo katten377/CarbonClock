@@ -305,9 +305,10 @@ fn atomic_switch_and_disk_revision() {
     t.start(p.subjects[1].id.clone());
     db.rev -= 1;
     assert!(db.save(&t, closed.as_ref(), None, None).is_err());
+    assert!(db.history(true).is_err()); // stale cached revision is not a coherent snapshot
+    db.rev += 1;
     assert_eq!(db.history(true).unwrap().len(), 1);
     assert!(db.history(false).unwrap().is_empty());
-    db.rev += 1;
     db.save(&t, closed.as_ref(), None, None).unwrap();
     assert_eq!(db.history(false).unwrap().len(), 1);
     assert_eq!(db.history(true).unwrap().len(), 2);

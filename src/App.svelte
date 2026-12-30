@@ -112,6 +112,7 @@
           "Сначала завершите занятие или отдых",
           "End your session or break first",
         ),
+        fileBusy: $lang("Операция с резервной копией уже выполняется", "A backup operation is already in progress"),
         cover: $lang("Не удалось показать окно отдыха", "Could not show the break window"),
         historyLoad: $lang("История пока недоступна. Повторяем чтение.", "History unavailable. Retrying."),
         mini: $lang("Не удалось изменить управление мини-окном", "Could not change mini-window controls"),
@@ -298,7 +299,7 @@
           </button>
         </div>
       </div>
-    {:else if $error || $clock.notice}
+    {:else if $error || $clock.notice || historyFailed}
       <div
         class={["banner", "notice-banner", { "notice-error": isError }]}
         role={isError ? "alert" : "status"}
@@ -313,13 +314,15 @@
             size={18}
           /><span>{message}</span>
         </div>
-        <button
-          class="plain icon"
-          aria-label={$lang("Закрыть", "Close")}
-          onclick={dismiss}
-        >
-          <Icon name="close" />
-        </button>
+        {#if $error || $clock.notice}
+          <button
+            class="plain icon"
+            aria-label={$lang("Закрыть", "Close")}
+            onclick={dismiss}
+          >
+            <Icon name="close" />
+          </button>
+        {/if}
       </div>
     {/if}
     {#if tab === 0}<Timer />{:else if tab === 1}<Stats

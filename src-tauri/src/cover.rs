@@ -297,19 +297,30 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_KEYDOWN if w == 27 => {
-            let _ = ESC.compare_exchange(0, tick(), SeqCst, SeqCst);
+            // Previous-key-state bit: a repeat must not start a hold after
+            // canceled input/focus loss (or an already held key at startup).
+            if l & (1isize << 30) == 0 {
+                let _ = ESC.compare_exchange(0, tick(), SeqCst, SeqCst);
+            }
             0
         }
         // The window can appear midway through a word. Never treat typing as consent to skip.
         WM_KEYDOWN if w == 13 || w == 32 => 0,
-        WM_KEYUP if w == 27 => {
+        WM_KEYUP | WM_SYSKEYUP if w == 27 => {
             ESC.store(0, SeqCst);
-            0
+            if m == WM_SYSKEYUP { DefWindowProcW(h, m, w, l) } else { 0 }
         }
-        WM_KILLFOCUS => {
+        // Interrupted input is never consent to end the break. Cancellation
+        // or deactivation may precede a missing button/key release.
+        WM_KILLFOCUS | WM_CANCELMODE => {
             PRESSED.store(0, SeqCst);
             ESC.store(0, SeqCst);
-            0
+            DefWindowProcW(h, m, w, l)
+        }
+        WM_ACTIVATEAPP if w == 0 => {
+            PRESSED.store(0, SeqCst);
+            ESC.store(0, SeqCst);
+            DefWindowProcW(h, m, w, l)
         }
         _ => DefWindowProcW(h, m, w, l),
     }

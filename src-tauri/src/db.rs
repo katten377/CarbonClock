@@ -269,6 +269,7 @@ fn validate_history(conn: &Connection, profile: &Profile, all: bool, collect: bo
     let subjects = profile.subjects.iter().map(|s| s.id.as_str()).collect();
     let mut ids = HashSet::new();
     let mut sessions = Vec::new();
+    let mut saw_active = false;
     let mut stmt = conn.prepare("SELECT id,subject,start,body,active,running FROM sessions WHERE active=0 OR ? ORDER BY start DESC,id")?;
     let mut rows = stmt.query([all])?;
     while let Some(row) = rows.next()? {
@@ -277,7 +278,8 @@ fn validate_history(conn: &Connection, profile: &Profile, all: bool, collect: bo
         let running: i64 = row.get(5)?;
         ensure!(row.get::<_, String>(0)? == session.id && row.get::<_, String>(1)? == session.subject &&
             row.get::<_, i64>(2)? == session.start && (0..=1).contains(&active) &&
-            (0..=active).contains(&running), "invalid history");
+            (0..=active).contains(&running) && (active == 0 || !saw_active), "invalid history");
+        saw_active |= active == 1;
         session.validate(&subjects, &mut ids)?;
         if collect { sessions.push(session); }
     }
@@ -289,19 +291,24 @@ impl Store {
         let mut conn = Connection::open(dir.join("clock.sqlite"))?;
         conn.busy_timeout(std::time::Duration::from_millis(800))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version >= 0, "unknown database");
         ensure!(version <= 1, "future schema");
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;",
-        )?;
+        // Reject unrelated schema-0 databases, including view-only schemas,
+        // before changing their persistent journal mode.
         if version == 0 {
             ensure!(
                 conn.query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table'",
+                    "SELECT count(*) FROM sqlite_master",
                     [],
                     |r| r.get::<_, i64>(0)
                 )? == 0,
                 "unknown database"
             );
+        }
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;",
+        )?;
+        if version == 0 {
             conn.execute_batch("BEGIN;
  CREATE TABLE profile (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL,rev INTEGER NOT NULL);
  CREATE TABLE sessions (id TEXT PRIMARY KEY,subject TEXT NOT NULL,start INTEGER NOT NULL,body TEXT NOT NULL,active INTEGER NOT NULL,running INTEGER NOT NULL CHECK(running<=active));
@@ -400,7 +407,16 @@ impl Store {
         Ok(())
     }
     pub fn history(&self, all: bool) -> Result<Vec<Session>> {
-        validate_history(&self.conn, &self.profile, all, true)
+        // Read revision and rows in one SQLite snapshot. Otherwise a competing
+        // writer can mix new history with this Store's cached profile/revision.
+        let tx = self.conn.unchecked_transaction()?;
+        ensure!(
+            tx.query_row("SELECT rev FROM profile WHERE id=1", [], |r| r.get::<_, i64>(0))? == self.rev,
+            "stale"
+        );
+        let sessions = validate_history(&tx, &self.profile, all, true)?;
+        tx.commit()?;
+        Ok(sessions)
     }
     pub fn snapshot(&self, device: String, parent: Option<String>) -> Result<Backup> {
         Ok(Backup {
@@ -458,3 +474,6 @@ mod local_io_tests;
 
 #[cfg(test)]
 mod rereview_tests;
+
+#[cfg(test)]
+mod ultra_tests;

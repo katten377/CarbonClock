@@ -33,7 +33,7 @@ CarbonClock считает время занятий и напоминает о�
 
 ### Windows 11 x64
 
-Установщик добавит CarbonClock в меню «Пуск» текущего пользователя. Для запуска без установки распакуйте **весь** архив `CarbonClock-1.0.2-win-x64.zip` и запустите `CarbonClock.exe`. Оставьте `WebView2Loader.dll` рядом с программой. Требуется установленный [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Сборка Windows без цифровой подписи. Устанавливать Node.js или Rust для запуска не нужно.
+Установщик добавит CarbonClock в меню «Пуск» текущего пользователя. Для запуска без установки распакуйте **весь** архив `CarbonClock-1.0.2-win-x64.zip` и запустите `CarbonClock.exe`. Если в архиве есть `WebView2Loader.dll`, оставьте его рядом с программой. Требуется установленный [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Сборка Windows без цифровой подписи. Устанавливать Node.js или Rust для запуска не нужно.
 
 ### macOS 13 и новее
 
