@@ -531,7 +531,7 @@ fn audit_pomodoro_deadline_during_passive_reading() {
 }
 
 #[test]
-fn audit_eye_idle_still_suppressed_even_with_pomodoro() {
+fn passive_activity_has_combined_break_but_background_idle_is_suppressed() {
     let p = Prefs {
         pomo: true,
         work: 2,
@@ -550,9 +550,204 @@ fn audit_eye_idle_still_suppressed_even_with_pomodoro() {
     let rest = t
         .rest
         .as_ref()
-        .expect("Pomodoro remains independent of eye-idle policy");
-    assert!(rest.pomo && !rest.eye);
-    assert_eq!(rest.hide_until, 0);
+        .expect("a running activity protects eyes even during passive reading");
+    assert!(rest.pomo && rest.eye);
+    assert_eq!(rest.hide_until - t.last.tick, p.seconds * 1000);
+}
+
+#[test]
+fn passive_activity_eye_deadline_and_second_interval_after_manual_end() {
+    let p = Prefs { interval: 1, seconds: 40, ..Prefs::default() };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, MIN - 1, 0);
+    assert!(t.running && t.rest.is_none());
+    assert_eq!(t.eye, MIN - 1);
+    go_idle(&mut t, &p, 1, 0);
+    let r = t.rest.as_ref().expect("input inactivity cannot erase tracked work");
+    assert!(r.eye && !r.pomo);
+    assert_eq!(r.until - t.last.tick, 40_000);
+    assert_eq!(t.eye, 0);
+    assert_eq!(t.current.as_ref().unwrap().total(), MIN);
+    go_idle(&mut t, &p, 5_000, 0);
+    t.cancel(); // early end through tray / UI
+    t.resume();
+    go_idle(&mut t, &p, MIN - 1, 0);
+    assert!(t.running && t.rest.is_none());
+    go_idle(&mut t, &p, 1, 0);
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye && !r.pomo));
+    assert_eq!(t.current.as_ref().unwrap().total(), 2 * MIN);
+}
+
+#[test]
+fn background_idle_does_not_accrue_and_explicit_activity_does() {
+    let p = Prefs { interval: 1, seconds: 40, ..Prefs::default() };
+    let mut t = Timer::new(at(0));
+    go_idle(&mut t, &p, 3 * MIN, 0);
+    assert!(!t.eye_counting());
+    assert_eq!(t.eye, 0);
+    assert!(t.rest.is_none());
+    t.start(id());
+    go_idle(&mut t, &p, 20_000, 0);
+    assert!(t.eye_counting());
+    assert_eq!(t.eye, 20_000);
+    t.pause();
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    assert!(!t.eye_counting());
+    assert_eq!(t.eye, 0);
+    assert!(t.rest.is_none());
+    t.resume();
+    go_idle(&mut t, &p, MIN - 1, 0);
+    assert!(t.running && t.rest.is_none());
+    go_idle(&mut t, &p, 1, 0);
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye && !r.pomo));
+    assert_eq!(t.current.as_ref().unwrap().total(), MIN + 20_000);
+}
+
+#[test]
+fn sleep_and_resume_reset_passive_eye_interval() {
+    let p = Prefs { interval: 1, seconds: 40, ..Prefs::default() };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, 30_000, 0);
+    let mut sleeping = at(31_000);
+    sleeping.asleep = true;
+    sleeping.idle = sleeping.tick;
+    t.advance(sleeping, &p, false);
+    assert!(!t.running && t.rest.is_none() && !t.eye_counting());
+    assert_eq!(t.eye, 0);
+    assert_eq!(t.current.as_ref().unwrap().total(), 30_000);
+    let mut awake = at(31_001);
+    awake.elapsed += 3 * MIN;
+    awake.idle = MIN;
+    t.advance(awake, &p, false);
+    assert!(!t.running && t.rest.is_none());
+    assert_eq!(t.eye, 0);
+    // Keep elapsed time including sleep, unbiased monotonic time only advances
+    // for the active post-resume interval.
+    t.resume();
+    for dt in [10_000; 6] {
+        let mut s = at(t.last.tick + dt);
+        s.elapsed += 3 * MIN;
+        s.idle = MIN;
+        t.advance(s, &p, false);
+    }
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye));
+    assert_eq!(t.current.as_ref().unwrap().total(), 30_000 + MIN);
+}
+
+#[test]
+fn passive_eye_respects_mute_and_scheduled_exceptions() {
+    let mut p = Prefs { interval: 1, muted: true, ..Prefs::default() };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    assert!(t.running && t.rest.is_none());
+    assert_eq!(t.eye, 0);
+    let old = p.clone();
+    p.muted = false;
+    p.rules.push(Rule {
+        id: id(), name: "lecture".into(), days: vec![3], date: None,
+        start: 1430, end: 1434, enabled: true,
+    });
+    t.prefs_changed(&old, &p);
+    go_idle(&mut t, &p, 2 * MIN, 0);
+    assert!(!t.blocked && t.running && t.rest.is_none());
+    assert_eq!(t.eye, 0);
+    go_idle(&mut t, &p, MIN, 0);
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye));
+}
+
+#[test]
+fn manual_pause_or_stop_at_eye_deadline_completes_before_background_cover() {
+    for stop in [false, true] {
+        let p = Prefs { interval: 1, seconds: 40, auto_resume: true, ..Prefs::default() };
+        let mut t = Timer::new(at(0));
+        t.start(id());
+        go(&mut t, &p, MIN - 1);
+        let before = t.version;
+        t.advance(at(MIN), &p, true);
+        assert!(t.running && t.rest.is_none());
+        assert_eq!(t.version, before, "the current command revision remains valid");
+        assert_eq!(t.eye, MIN);
+        if stop {
+            let session = t.stop(false).expect("stop must not be rejected by the new cover");
+            assert_eq!(session.total(), MIN);
+        } else {
+            t.pause();
+        }
+        t.advance(at(MIN + 1), &p, false);
+        let r = t.rest.as_ref().expect("still show the due eye break with recent input");
+        assert!(r.eye && !r.from_work);
+        go(&mut t, &p, 40_000);
+        assert!(t.rest.is_none() && !t.running, "manual pause/stop must not auto-resume");
+        assert_eq!(t.current.is_none(), stop);
+    }
+}
+
+#[test]
+fn passive_eye_auto_resume_requires_recent_input_and_repeats() {
+    for recent in [true, false] {
+        let p = Prefs { interval: 1, seconds: 40, auto_resume: true, ..Prefs::default() };
+        let mut t = Timer::new(at(0));
+        t.start(id());
+        go_idle(&mut t, &p, MIN, 0);
+        assert!(t.rest.as_ref().is_some_and(|r| r.eye && r.from_work));
+        go_idle(&mut t, &p, 39_999, 0);
+        let mut expiry = at(MIN + 40_000);
+        expiry.idle = if recent { 0 } else { expiry.tick };
+        t.advance(expiry, &p, false);
+        assert_eq!(t.running, recent);
+        assert!(t.rest.is_none());
+        assert_eq!(t.current.as_ref().unwrap().total(), MIN);
+        if !recent {
+            t.resume();
+        }
+        go_idle(&mut t, &p, MIN, 0);
+        assert!(t.rest.as_ref().is_some_and(|r| r.eye));
+        assert_eq!(t.current.as_ref().unwrap().total(), 2 * MIN);
+    }
+}
+
+#[test]
+fn passive_eye_settings_reset_only_the_reminder_not_activity() {
+    let mut p = Prefs { interval: 2, seconds: 40, ..Prefs::default() };
+    let mut t = Timer::new(at(0));
+    t.start(id());
+    go_idle(&mut t, &p, MIN, 0);
+    assert_eq!(t.eye, MIN);
+    let old = p.clone();
+    p.interval = 1;
+    t.prefs_changed(&old, &p);
+    assert!(t.running && t.rest.is_none());
+    assert_eq!(t.eye, 0);
+    assert_eq!(t.current.as_ref().unwrap().total(), MIN);
+    go_idle(&mut t, &p, 30_000, 0);
+    let old = p.clone();
+    p.eyes = false;
+    t.prefs_changed(&old, &p);
+    assert_eq!(t.eye, 0);
+    go_idle(&mut t, &p, MIN, 0);
+    assert!(t.running && t.rest.is_none());
+    let old = p.clone();
+    p.eyes = true;
+    t.prefs_changed(&old, &p);
+    go_idle(&mut t, &p, 30_000, 0);
+    assert_eq!(t.eye, 30_000);
+    let old = p.clone();
+    p.muted = true;
+    t.prefs_changed(&old, &p);
+    assert_eq!(t.eye, 0);
+    go_idle(&mut t, &p, MIN, 0);
+    let old = p.clone();
+    p.muted = false;
+    t.prefs_changed(&old, &p);
+    assert_eq!(t.current.as_ref().unwrap().total(), 4 * MIN);
+    go_idle(&mut t, &p, MIN - 1, 0);
+    assert!(t.running && t.rest.is_none());
+    go_idle(&mut t, &p, 1, 0);
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye));
+    assert_eq!(t.current.as_ref().unwrap().total(), 5 * MIN);
 }
 
 #[test]

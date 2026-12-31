@@ -346,6 +346,12 @@
             "Resume activity after a break",
           ),
         )}
+        <small>
+          {$lang(
+            "После полного отдыха занятие продолжится автоматически, если в последнюю минуту был ввод. Иначе продолжите его вручную.",
+            "After a full break, activity resumes automatically only if there was input in the last minute. Otherwise resume manually.",
+          )}
+        </small>
       {/if}
     </section>
     <section id="eyes">
@@ -355,8 +361,8 @@
         $lang("Включить защиту глаз", "Enable eye protection"),
       )}<small>
         {$lang(
-          "Работает и без запущенного таймера.",
-          "Also works when the timer is stopped.",
+          "Во время занятия учитывает и чтение без ввода. Вне занятия работает при активности.",
+          "Counts passive reading during an activity, and input activity between sessions.",
         )}
       </small>
       {#if p.eyes}

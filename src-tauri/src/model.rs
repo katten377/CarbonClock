@@ -527,6 +527,13 @@ impl Timer {
             self.version += 1
         }
     }
+    // A running activity explicitly represents screen time, including passive
+    // reading, videos and thinking. Only the background eye timer uses input
+    // inactivity as a proxy for absence. Sleep/lock still resets both clocks.
+    pub fn eye_counting(&self) -> bool {
+        !self.last.asleep && (self.running || (0..MIN).contains(&self.last.idle))
+    }
+
     // Align the deadlines without crediting unfinished work to a Pomodoro cycle.
     pub fn eye_remaining(&self, p: &Prefs) -> i64 {
         let eye = p.interval * MIN - self.eye;
@@ -603,25 +610,29 @@ impl Timer {
             return;
         }
         let pomo = finished && !command_pause;
-        let active_input = (0..MIN).contains(&idle);
-        if !active_input {
+        let eye_counting = self.eye_counting();
+        if !eye_counting {
             if idle >= MIN.max(p.seconds * 1000) {
                 self.eye = 0
             }
-            // Eye protection is activity-based, but a running Pomodoro
-            // also measures passive reading or watching a lecture. Its due
-            // break must not disappear just because there was no input.
             if !pomo {
                 return;
             }
         }
-        if p.eyes && active_input {
+        if p.eyes && eye_counting {
             self.eye += dt
         }
+        // A pause/stop/exit command at the exact eye deadline must still
+        // succeed. Do not start a cover until that command has been applied;
+        // keep the accumulated eye time, so recent input can trigger the eye
+        // break on the next sample even outside the activity.
+        if command_pause {
+            return;
+        }
         let eye = p.eyes
-            && active_input
+            && eye_counting
             && ((pomo && p.sync_breaks)
-                || (self.eye >= p.interval * MIN && (command_pause || self.eye_remaining(p) <= 0)));
+                || (self.eye >= p.interval * MIN && self.eye_remaining(p) <= 0));
         if !eye && !pomo {
             return;
         }

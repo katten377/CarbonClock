@@ -2,7 +2,7 @@ use crate::model::{Hotkey, Sample};
 use std::{
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::{
@@ -10,7 +10,9 @@ use windows_sys::Win32::{
     Globalization::{GetUserDefaultUILanguage, CompareStringOrdinal},
     Graphics::Gdi::*,
     System::{
-        Registry::*, RemoteDesktop::*, SystemInformation::GetTickCount64, Time::*,
+        Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING},
+        Registry::*, RemoteDesktop::*, SystemInformation::GetTickCount64,
+        SystemServices::GUID_SESSION_DISPLAY_STATUS, Time::*,
         WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
     },
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -22,6 +24,8 @@ pub static MOVED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::n
 static LOCK: AtomicBool = AtomicBool::new(false);
 static DISCONNECTED: AtomicBool = AtomicBool::new(false);
 static SLEEP: AtomicBool = AtomicBool::new(false);
+static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
+static DISPLAY_NOTIFICATION: AtomicIsize = AtomicIsize::new(0);
 pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY: AtomicBool = AtomicBool::new(false);
 pub static APPEARANCE: AtomicBool = AtomicBool::new(false);
@@ -57,9 +61,36 @@ pub fn sample() -> Sample {
             tick(),
             GetTickCount64() as i64,
             idle,
-            LOCK.load(Ordering::SeqCst) || DISCONNECTED.load(Ordering::SeqCst) || SLEEP.load(Ordering::SeqCst),
+            LOCK.load(Ordering::SeqCst) || DISCONNECTED.load(Ordering::SeqCst)
+                || SLEEP.load(Ordering::SeqCst) || SCREEN_OFF.load(Ordering::SeqCst),
             zone,
         )
+    }
+}
+// Microsoft recommends GUID_SESSION_DISPLAY_STATUS for interactive apps
+// (rather than the global console display status used by session 0).
+// Only the documented DWORD payload is accepted: off, on or dimmed.
+unsafe fn session_display_off(l: isize) -> Option<bool> {
+    if l == 0 { return None; }
+    let packet = l as *const POWERBROADCAST_SETTING;
+    let guid = std::ptr::addr_of!((*packet).PowerSetting).read_unaligned();
+    let expected = GUID_SESSION_DISPLAY_STATUS;
+    if (guid.data1, guid.data2, guid.data3, guid.data4)
+        != (expected.data1, expected.data2, expected.data3, expected.data4)
+        || std::ptr::addr_of!((*packet).DataLength).read_unaligned() != 4
+    {
+        return None;
+    }
+    let value = std::ptr::addr_of!((*packet).Data).cast::<u32>().read_unaligned();
+    match value {
+        0 => Some(true),
+        1 | 2 => Some(false),
+        _ => None,
+    }
+}
+fn apply_display_state(off: bool, screen_off: &AtomicBool, interrupt: &AtomicBool) {
+    if screen_off.swap(off, Ordering::SeqCst) != off {
+        interrupt.store(true, Ordering::SeqCst);
     }
 }
 unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
@@ -83,6 +114,11 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
                 SLEEP.store(false, Ordering::SeqCst);
                 INTERRUPT.store(true, Ordering::SeqCst);
             }
+            PBT_POWERSETTINGCHANGE => {
+                if let Some(off) = session_display_off(l) {
+                    apply_display_state(off, &SCREEN_OFF, &INTERRUPT);
+                }
+            }
             _ => {}
         },
         WM_SETTINGCHANGE => APPEARANCE.store(true, Ordering::SeqCst),
@@ -93,6 +129,14 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
             INTERRUPT.store(true, Ordering::SeqCst);
         }
         WM_ENDSESSION if w != 0 => EXIT.store(true, Ordering::SeqCst),
+        WM_NCDESTROY => {
+            let notification = DISPLAY_NOTIFICATION.swap(0, Ordering::SeqCst);
+            if notification != 0 {
+                UnregisterPowerSettingNotification(notification);
+            }
+            WTSUnRegisterSessionNotification(h);
+            RemoveWindowSubclass(h, Some(events), 1);
+        }
 
         _ => {}
     }
@@ -101,8 +145,64 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
 pub fn subscribe(app: &AppHandle) {
     let h = app.get_webview_window("main").unwrap().hwnd().unwrap().0 as HWND;
     unsafe {
-        SetWindowSubclass(h, Some(events), 1, 0);
-        WTSRegisterSessionNotification(h, 0);
+        if SetWindowSubclass(h, Some(events), 1, 0) != 0 {
+            WTSRegisterSessionNotification(h, 0);
+            let notification = RegisterPowerSettingNotification(
+                h, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
+            DISPLAY_NOTIFICATION.store(notification, Ordering::SeqCst);
+        }
+    }
+}
+#[cfg(test)]
+mod display_power_tests {
+    use super::*;
+    #[repr(C)]
+    struct DisplayPacket {
+        guid: windows_sys::core::GUID,
+        length: u32,
+        value: u32,
+    }
+
+    #[test]
+    fn only_valid_session_display_payload_changes_state() {
+        let mut packet = DisplayPacket { guid: GUID_SESSION_DISPLAY_STATUS, length: 4, value: 0 };
+        assert_eq!(std::mem::offset_of!(DisplayPacket, value),
+                   std::mem::offset_of!(POWERBROADCAST_SETTING, Data));
+        fn decode(p: &DisplayPacket) -> Option<bool> {
+            unsafe { session_display_off(p as *const DisplayPacket as isize) }
+        }
+        assert_eq!(decode(&packet), Some(true));
+        packet.value = 1;
+        assert_eq!(decode(&packet), Some(false));
+        packet.value = 2;
+        assert_eq!(decode(&packet), Some(false));
+        packet.value = 3;
+        assert_eq!(decode(&packet), None);
+        packet.value = 0;
+        packet.length = 1;
+        assert_eq!(decode(&packet), None);
+        packet.length = 4;
+        packet.guid = windows_sys::core::GUID::default();
+        assert_eq!(decode(&packet), None);
+        assert_eq!(unsafe { session_display_off(0) }, None);
+    }
+
+    #[test]
+    fn display_off_and_wake_signal_only_real_transitions() {
+        let off = AtomicBool::new(false);
+        let interrupt = AtomicBool::new(false);
+        apply_display_state(false, &off, &interrupt);
+        assert!(!off.load(Ordering::SeqCst));
+        assert!(!interrupt.swap(false, Ordering::SeqCst));
+        apply_display_state(true, &off, &interrupt);
+        assert!(off.load(Ordering::SeqCst));
+        assert!(interrupt.swap(false, Ordering::SeqCst));
+        apply_display_state(true, &off, &interrupt);
+        assert!(!interrupt.swap(false, Ordering::SeqCst));
+        apply_display_state(false, &off, &interrupt);
+        assert!(!off.load(Ordering::SeqCst));
+        assert!(interrupt.swap(false, Ordering::SeqCst));
     }
 }
 pub fn register_hotkey(key: Hotkey) -> bool {

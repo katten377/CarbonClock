@@ -18,7 +18,7 @@ jobs:
         shell: pwsh
       - run: node tests/ui-regression.mjs
       - run: node tests/css-compat.mjs
-      - name: Compile current installer, test published 1.0.1 upgrade and uninstall
+      - name: Compile current installer, test published 1.0.2 upgrade and uninstall
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -66,20 +66,22 @@ jobs:
             if ((Get-FileHash "$data\test.txt").Hash -ne $profileHash) {throw 'Profile lost or changed'}
           }
           # Real upgrade regression: use the exact previous published installer; no floating latest URL.
-          $old = Join-Path $env:RUNNER_TEMP 'CarbonClock-1.0.1-win-x64-setup.exe'
-          $oldHash = '6FE34D892E48DDD573F59C332D10C0AAEA46749795ABED6D5846EF5FCAD93030'
-          Invoke-WebRequest 'https://github.com/katten377/CarbonClock/releases/download/v1.0.1/CarbonClock-1.0.1-win-x64-setup.exe' -OutFile $old -MaximumRetryCount 3 -RetryIntervalSec 3
+          $old = Join-Path $env:RUNNER_TEMP 'CarbonClock-1.0.2-win-x64-setup.exe'
+          $oldHash = '39BD3725D7BEBB6DA0F2DCA8D82977071F73B330937A83C85B325A2D8F61004F'
+          Invoke-WebRequest 'https://github.com/katten377/CarbonClock/releases/download/v1.0.2/CarbonClock-1.0.2-win-x64-setup.exe' -OutFile $old -MaximumRetryCount 3 -RetryIntervalSec 3
           if ((Get-FileHash $old).Hash -ne $oldHash) {throw 'Previous installer digest differs'}
           $proc = Start-Process $old -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=russian' -PassThru -Wait -WindowStyle Hidden
-          if ($proc.ExitCode -or (Get-Item "$dir\CarbonClock.exe").VersionInfo.ProductVersion -ne '1.0.1') {throw 'Previous version installation failed'}
+          if ($proc.ExitCode -or (Get-Item "$dir\CarbonClock.exe").VersionInfo.ProductVersion -ne '1.0.2') {throw 'Previous version installation failed'}
           Assert-Profile
           if ((Get-Item $key).GetValueNames() -contains 'CarbonClock') {throw 'Old installer enabled autostart unexpectedly'}
           # Launch real installed binary with a disposable QA SQLite profile; never the normal application profile.
-          $smokeRoot = Join-Path $env:RUNNER_TEMP ("CarbonClock-smoke-"+[guid]::NewGuid().ToString('N'))
-          New-Item -Type Directory $smokeRoot | Out-Null
-          $qaDb = Join-Path $smokeRoot 'CarbonClock-QA\clock.sqlite'
           function Test-InstalledApp {
             param([string]$ExpectedVersion)
+            # Fresh readiness marker for each binary; never mistake the previous
+            # launch's QA database/WAL for a successful upgraded launch.
+            $smokeRoot = Join-Path $env:RUNNER_TEMP ("CarbonClock-smoke-"+[guid]::NewGuid().ToString('N'))
+            New-Item -Type Directory $smokeRoot | Out-Null
+            $qaDb = Join-Path $smokeRoot 'CarbonClock-QA\clock.sqlite'
             $oldTemp = $env:TEMP; $oldTmp = $env:TMP; $proc = $null
             try {
               if ((Get-Item "$dir\CarbonClock.exe").VersionInfo.ProductVersion -ne $ExpectedVersion) {throw "Unexpected app version $ExpectedVersion"}
@@ -105,7 +107,7 @@ jobs:
               $env:TEMP = $oldTemp; $env:TMP = $oldTmp
             }
           }
-          Test-InstalledApp '1.0.1'
+          Test-InstalledApp '1.0.2'
           # An existing portable startup command must be migrated during the real upgrade.
           $startup = '"'+$dir+'\CarbonClock.exe" --tray'
           Set-ItemProperty $key CarbonClock '"C:\Portable\CarbonClock.exe" --tray'
