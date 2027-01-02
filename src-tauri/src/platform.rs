@@ -93,27 +93,27 @@ fn apply_display_state(off: bool, screen_off: &AtomicBool, interrupt: &AtomicBoo
         interrupt.store(true, Ordering::SeqCst);
     }
 }
+fn session_event(kind:u32, lock:&AtomicBool, disconnected:&AtomicBool, interrupt:&AtomicBool) {
+    match kind {
+        WTS_SESSION_LOCK => apply_display_state(true, lock, interrupt),
+        WTS_SESSION_UNLOCK => apply_display_state(false, lock, interrupt),
+        WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => apply_display_state(true, disconnected, interrupt),
+        WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => apply_display_state(false, disconnected, interrupt),
+        _ => {}
+    }
+}
+fn power_event(kind:u32, sleep:&AtomicBool, interrupt:&AtomicBool) {
+    match kind {
+        PBT_APMSUSPEND => apply_display_state(true,sleep,interrupt),
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => apply_display_state(false,sleep,interrupt),
+        _ => {}
+    }
+}
 unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
     match m {
-        WM_WTSSESSION_CHANGE => {
-            match w as u32 {
-                WTS_SESSION_LOCK => LOCK.store(true, Ordering::SeqCst),
-                WTS_SESSION_UNLOCK => LOCK.store(false, Ordering::SeqCst),
-                WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => DISCONNECTED.store(true, Ordering::SeqCst),
-                WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => DISCONNECTED.store(false, Ordering::SeqCst),
-                _ => {}
-            }
-            INTERRUPT.store(true, Ordering::SeqCst);
-        }
+        WM_WTSSESSION_CHANGE => session_event(w as u32, &LOCK, &DISCONNECTED, &INTERRUPT),
         WM_POWERBROADCAST => match w as u32 {
-            PBT_APMSUSPEND => {
-                SLEEP.store(true, Ordering::SeqCst);
-                INTERRUPT.store(true, Ordering::SeqCst);
-            }
-            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
-                SLEEP.store(false, Ordering::SeqCst);
-                INTERRUPT.store(true, Ordering::SeqCst);
-            }
+            PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => power_event(w as u32,&SLEEP,&INTERRUPT),
             PBT_POWERSETTINGCHANGE => {
                 if let Some(off) = session_display_off(l) {
                     apply_display_state(off, &SCREEN_OFF, &INTERRUPT);
@@ -124,9 +124,6 @@ unsafe extern "system" fn events(h: HWND, m: u32, w: usize, l: isize, _: usize, 
         WM_SETTINGCHANGE => APPEARANCE.store(true, Ordering::SeqCst),
         WM_DISPLAYCHANGE | WM_TIMECHANGE => {
             DISPLAY.store(true, Ordering::SeqCst)
-        }
-        WM_QUERYENDSESSION => {
-            INTERRUPT.store(true, Ordering::SeqCst);
         }
         WM_ENDSESSION if w != 0 => EXIT.store(true, Ordering::SeqCst),
         WM_NCDESTROY => {
@@ -188,6 +185,30 @@ mod display_power_tests {
         assert_eq!(unsafe { session_display_off(0) }, None);
     }
 
+    #[test]
+    fn unrelated_and_duplicate_session_power_events_do_not_reset_clock() {
+        let lock=AtomicBool::new(false);let disconnected=AtomicBool::new(false);
+        let sleep=AtomicBool::new(false);let int=AtomicBool::new(false);
+        session_event(u32::MAX,&lock,&disconnected,&int);
+        assert!(!int.swap(false,Ordering::SeqCst));
+        session_event(WTS_SESSION_LOCK,&lock,&disconnected,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        session_event(WTS_SESSION_LOCK,&lock,&disconnected,&int);
+        assert!(!int.swap(false,Ordering::SeqCst));
+        session_event(WTS_REMOTE_DISCONNECT,&lock,&disconnected,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        session_event(WTS_SESSION_UNLOCK,&lock,&disconnected,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        assert!(disconnected.load(Ordering::SeqCst));
+        session_event(WTS_CONSOLE_CONNECT,&lock,&disconnected,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        power_event(PBT_APMSUSPEND,&sleep,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        power_event(PBT_APMRESUMEAUTOMATIC,&sleep,&int);
+        assert!(int.swap(false,Ordering::SeqCst));
+        power_event(PBT_APMRESUMESUSPEND,&sleep,&int);
+        assert!(!int.swap(false,Ordering::SeqCst));
+    }
     #[test]
     fn display_off_and_wake_signal_only_real_transitions() {
         let off = AtomicBool::new(false);
@@ -271,7 +292,8 @@ pub fn file(save: bool) -> Option<PathBuf> {
         if ok == 0 {
             return None;
         }
-        let path = PathBuf::from(String::from_utf16_lossy(
+        use std::os::windows::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(
             &name[..name.iter().position(|v| *v == 0)?],
         ));
         path.extension()?

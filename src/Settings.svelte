@@ -361,8 +361,8 @@
         $lang("Включить защиту глаз", "Enable eye protection"),
       )}<small>
         {$lang(
-          "Во время занятия учитывает и чтение без ввода. Вне занятия работает при активности.",
-          "Counts passive reading during an activity, and input activity between sessions.",
+          "Считает время при включённом и разблокированном экране, даже без занятия и ввода.",
+          "Counts time while the screen is on and unlocked, even without an activity or input.",
         )}
       </small>
       {#if p.eyes}

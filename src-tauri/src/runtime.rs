@@ -55,6 +55,7 @@ fn next_break(t: &Timer, p: &Prefs) -> Option<(i64, bool)> {
     if t.last.asleep || t.blocked || p.muted || t.rest.is_some() {
         return None;
     }
+    if let Some(retry) = t.retry_remaining() { return Some(retry); }
     let eye = (p.eyes && t.eye_counting()).then(|| t.eye_remaining(p));
     let pomo = (p.pomo && t.running).then(|| p.work * MIN - t.work);
     match (eye, pomo) {
@@ -101,6 +102,13 @@ fn tray_tip(t: &Timer, p: &Prefs, ru: bool, failed: bool) -> String {
         }
         .into();
     }
+    if !t.last.asleep && !t.blocked && !p.muted {
+        if let Some((ms, _)) = t.retry_remaining() {
+            let time = tray_time(ms);
+            return if ru { format!("Повтор перерыва через {time}") }
+                else { format!("Retry break in {time}") };
+        }
+    }
     if let Some((ms, eye)) = next_break(t, p) {
         let time = tray_time(ms);
         return match (ru, eye) {
@@ -130,9 +138,9 @@ fn tray_tip(t: &Timer, p: &Prefs, ru: bool, failed: bool) -> String {
         .into();
     }
     if ru {
-        "Защита глаз — ожидание активности".into()
+        "Защита глаз — экран недоступен".into()
     } else {
-        "Eye protection — waiting for activity".into()
+        "Eye protection - screen unavailable".into()
     }
 }
 type TrayMenu = (bool, bool, bool, bool, bool, bool);
@@ -390,7 +398,7 @@ impl Runtime {
         let t = &self.t;
         let next = if self.error { None } else { next_break(t, p) };
         json!({"profile":self.db.profile,"running":t.running,"current":t.current,"rest":t.rest,
- "through":self.through,"eyeNext":next.is_some_and(|(_,eye)|eye),"longNext":(t.cycles+1)%p.cycles==0,"hidden":rest_hidden(t),"remaining":t.rest.as_ref().map(|r|r.until-t.last.tick),"next":next.map(|(ms,_)|ms),"blocked":t.blocked,"mini":self.mini,"ver":t.version,"history":self.history,
+ "through":self.through,"eyeNext":next.is_some_and(|(_,eye)|eye),"longNext":(t.cycles+1)%p.cycles==0,"hidden":rest_hidden(t),"remaining":t.rest.as_ref().map(|r|r.until-t.last.tick),"next":next.map(|(ms,_)|ms),"blocked":t.blocked,"screenPaused":t.last.asleep,"retrying":t.retry_remaining().is_some(),"mini":self.mini,"ver":t.version,"history":self.history,
  "notice":self.notice,"failed":self.error,"saved":self.saved_ms,"dark":self.dark,"ru":os::russian(&p.lang),"startup":self.startup,"qa":self.qa})
     }
     fn save(
@@ -468,13 +476,15 @@ impl Runtime {
         let reserved = if requested_hotkey {
             self.reserve_hotkey(&p.hotkey)?
         } else {
-            None
+            // Recover an unavailable startup chord opportunistically without
+            // blocking unrelated settings (including disabling breaks).
+            self.reserve_hotkey(&p.hotkey).ok().flatten()
         };
         if let Err(e) = self.save(None, Some(&profile), None) {
             self.release_reservation(reserved);
             return Err(e);
         }
-        if requested_hotkey {
+        if requested_hotkey || reserved.is_some() {
             self.finish_hotkey(&p.hotkey, reserved);
         }
         self.t.prefs_changed(&old, p);
@@ -604,7 +614,7 @@ impl Runtime {
                 let _ = app.emit_to("main", "schedule", ());
             }
             "end" => {
-                ensure!(!rest_hidden(&self.t), "busy");
+                ensure!(rest_end_available(&self.t), "busy");
                 self.guard = None;
                 self.t.cancel();
                 self.save(None, None, None)?
@@ -619,7 +629,7 @@ impl Runtime {
                 ensure!(!self.qa && os::startup(Some(v)) == Ok(v), "startup");
                 self.startup = v
             }
-            "ack" => self.notice.clear(),
+            "ack" => { if d["notice"].as_str() == Some(self.notice.as_str()) { self.notice.clear(); } },
             "hotkeyCapture" => {
                 self.capture_hotkey_until = if d["enabled"] == true {
                     self.t.last.tick + 60000
@@ -721,38 +731,45 @@ impl Runtime {
             s.asleep = true;
         }
         if os::APPEARANCE.swap(false, SeqCst) { self.dark = os::dark(); }
-        if os::DISPLAY.swap(false, SeqCst) {
-            self.t.cancel();
-            self.dark = os::dark();
-            let pos = std::fs::read(self.dir.join("position.json"))
-                .ok()
-                .and_then(|v| serde_json::from_slice(&v).ok());
-            os::mini_pos(app, pos);
-        }
+        let display_changed = os::DISPLAY.swap(false, SeqCst);
         let now = s.tick;
         let p = &self.db.profile.prefs;
-        if self.t.running
-            && now - self.saved > 5000
-            && now - self.t.last.tick <= 10000
-            && !s.asleep
-            && s.elapsed - self.t.last.elapsed - (now - self.t.last.tick) <= 1000
-        {
-            self.error = true;
-            self.t.pause()
-        }
         if self.error {
             s.asleep = true
         }
-        if self.t.rest.as_ref().is_some_and(|r| now >= r.until)
-            && !self.guard.as_mut().is_some_and(Guard::confirmed_complete)
-        {
-            if self.guard.as_mut().is_none_or(Guard::failed) { self.notice = "cover".into(); }
-            self.t.cancel()
+        if let Some(r) = self.t.rest.as_ref() {
+            let matched = self.guard.as_ref().is_some_and(|g| g.id == r.id);
+            let dismissed = matched && self.guard.as_mut().and_then(Guard::exit_code) == Some(3);
+            if dismissed {
+                self.t.cancel();
+            } else if now >= r.until {
+                let completed = matched && self.guard.as_mut().is_some_and(|g| g.until >= r.until && g.confirmed_complete());
+                if completed {
+                    if self.notice == "cover" { self.notice.clear(); }
+                    self.t.confirm_rest(s.clone(), p);
+                } else if matched && self.guard.as_mut().and_then(Guard::exit_code) == Some(3) {
+                    self.t.cancel();
+                } else {
+                    self.notice = "cover".into();
+                    self.t.abort_rest(now);
+                }
+            } else if display_changed {
+                self.t.abort_rest(now);
+            }
+        }
+        if display_changed {
+            let pos = std::fs::read(self.dir.join("position.json")).ok()
+                .and_then(|v| serde_json::from_slice(&v).ok());
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || os::mini_pos(&app2, pos));
         }
         self.t
             .advance(s, p, matches!(op, "pause" | "stop" | "exit"));
         if self.t.rest.is_none() {
-            self.guard = None
+            self.guard = None;
+            if self.notice == "cover" && self.t.retry_remaining().is_none() {
+                self.notice.clear();
+            }
         }
         if !self.error && (prev != self.t.version || self.t.running && now - self.saved >= 3000) {
             let _ = self.save(None, None, None);
@@ -773,11 +790,13 @@ impl Runtime {
             let now = os::sample();
             let until = now.tick + p.cover_limit(now.wall, r.until - now.tick);
             if until <= now.tick || now.asleep {
-                self.t.cancel();
+                self.t.abort_rest(now.tick);
+                self.guard = None;
                 return;
             }
             let spec = Spec {
                 until,
+                duration_ms: (until - self.t.last.tick).max(0),
                 hide: r.hide_until,
                 dark: if p.theme == "system" {
                     self.dark
@@ -796,8 +815,15 @@ impl Runtime {
             self.guard = Guard::start(r.id.clone(), spec).ok()
         }
         if !self.guard.as_mut().is_some_and(Guard::ping) {
-            if self.guard.as_mut().is_none_or(Guard::failed) { self.notice = "cover".into(); }
-            self.t.cancel();
+            // A successful exit can race the sample taken before this call.
+            match self.guard.as_mut().and_then(Guard::exit_code) {
+                Some(0) if self.guard.as_ref().is_some_and(|g| g.until >= r.until) => return,
+                Some(3) => self.t.cancel(),
+                _ => {
+                    self.notice = "cover".into();
+                    self.t.abort_rest(os::tick());
+                }
+            }
             self.guard = None;
             let _ = self.save(None, None, None);
         }
@@ -920,8 +946,11 @@ impl Runtime {
             let paused = self.error || self.notice == "cover" || self.t.rest.is_some() || scheduled_pause(&self.t, p);
             let end_available = rest_end_available(&self.t);
             let tip = if self.notice == "cover" && !self.error {
-                if ru { "Сбой окна отдыха — откройте CarbonClock".into() }
-                else { "Break window failed — open CarbonClock".into() }
+                if let Some((ms, _)) = self.t.retry_remaining() {
+                    let time = tray_time(ms);
+                    if ru { format!("Сбой окна — повтор через {time}") }
+                    else { format!("Break window failed - retry in {time}") }
+                } else { tray_tip(&self.t, p, ru, self.error) }
             } else {
                 tray_tip(&self.t, p, ru, self.error)
             };
@@ -1036,9 +1065,9 @@ mod tray_tests {
         t.eye = 1_199_999;
         assert_eq!(tray_tip(&t, &p, false, false), "Eye protection — break in 00:01");
         t.last.idle = MIN;
-        assert_eq!(next_break(&t, &p), None);
-        assert_eq!(tray_tip(&t, &p, true, false), "Защита глаз — ожидание активности");
-        assert_eq!(tray_tip(&t, &p, false, false), "Eye protection — waiting for activity");
+        assert_eq!(next_break(&t, &p), Some((1,true)));
+        t.last.idle = -1;
+        assert_eq!(next_break(&t, &p), Some((1,true)));
         t.start(id());
         assert_eq!(next_break(&t, &p), Some((1, true)));
         p.pomo = true;

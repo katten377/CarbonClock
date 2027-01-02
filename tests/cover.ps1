@@ -29,7 +29,7 @@ public class CoverTest {
 }
 '@
 New-Item -ItemType Directory -Force -Path $OutputPath | Out-Null
-foreach($case in @('hidden','visible','escape','disconnect','cancelmode-mouse','cancelmode-escape','deactivate-escape','repeat-after-deactivate','system-keyup')){
+foreach($case in @('hidden','visible','escape','disconnect','cancelmode-mouse','cancelmode-escape','deactivate-escape','repeat-after-deactivate','system-keyup','display-change','time-change')){
  $info=[Diagnostics.ProcessStartInfo]::new((Resolve-Path $Exe).Path,'--cover')
  $info.UseShellExecute=$false
  $info.CreateNoWindow=$true
@@ -117,6 +117,8 @@ foreach($case in @('hidden','visible','escape','disconnect','cancelmode-mouse','
    [void][CoverTest]::PostMessage($h,0x202,0,$point)
   }
 
+  if($case -eq 'display-change'){[void][CoverTest]::PostMessage($h,0x007e,0,0)}
+  if($case -eq 'time-change'){[void][CoverTest]::PostMessage($h,0x001e,0,0)}
   if($case -eq 'disconnect'){$process.StandardInput.Close()}
   while(!$process.WaitForExit(150) -and [CoverTest]::Now() -lt $deadline+150){
    if($case -ne 'disconnect'){try {$process.StandardInput.WriteLine('.')} catch {if(!$process.WaitForExit(300)){throw}}}
@@ -133,6 +135,7 @@ foreach($case in @('hidden','visible','escape','disconnect','cancelmode-mouse','
   if(!$natural -and $left -lt 400){throw 'Manual close failed'}
   if($natural -and $process.ExitCode -ne 0){throw "$case natural completion failed"}
   if($case -eq "visible" -and $process.ExitCode -ne 3){throw "Manual completion code invalid"}
+  if($case -in @('display-change','time-change') -and $process.ExitCode -ne 4){throw 'System change should be interruption'}
   if($case -eq "disconnect" -and $process.ExitCode -ne 5){throw "Disconnect should be failure"}
   Write-Output "$case exit=$($process.ExitCode) remaining=$left"
  }finally{

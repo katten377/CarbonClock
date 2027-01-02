@@ -8,7 +8,8 @@
 
 extern void cc_event(int);
 extern void cc_hotkey(int32_t);
-extern void cc_painted(void);
+extern void cc_painted(uintptr_t);
+extern void cc_expected(size_t);
 int64_t cc_time(bool continuous) {
     return clock_gettime_nsec_np(continuous ? CLOCK_MONOTONIC : CLOCK_UPTIME_RAW)/1000000;
 }
@@ -222,7 +223,7 @@ static uint32_t breakAccent;
         [[NSBezierPath bezierPathWithRoundedRect:self.button xRadius:6 yRadius:6]fill];
         [self text:russian?@"Закончить отдых":@"End break" at:-120 size:16];
     }
-    cc_painted();
+    cc_painted((uintptr_t)(__bridge void *)self);
 }
 @end
 void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test,bool eye,uint32_t accent) {
@@ -231,7 +232,9 @@ void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test,bool eye,uint
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         NSMutableArray *windows=[NSMutableArray array];
-        for(NSScreen *screen in NSScreen.screens){
+        NSArray<NSScreen *> *screens=NSScreen.screens;
+        cc_expected(test ? MIN(1,screens.count) : screens.count);
+        for(NSScreen *screen in screens){
             NSRect r=test?NSMakeRect(60,60,760,480):screen.frame;
             CCWindow *w=[[CCWindow alloc]initWithContentRect:r styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
             w.backgroundColor=[NSColor colorWithWhite:night?0.08:0.94 alpha:1];
@@ -244,7 +247,11 @@ void cc_break(int64_t end,int64_t hide,bool dark,bool ru,bool test,bool eye,uint
         }
         if(!windows.count)_exit(5);
         if(!test){[NSApp activateIgnoringOtherApps:YES];[windows.firstObject makeKeyWindow];}
-        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n){_exit(3);}];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n){_exit(4);}];
+        NSNotificationCenter *workspace=NSWorkspace.sharedWorkspace.notificationCenter;
+        for (NSString *name in @[NSWorkspaceWillSleepNotification,NSWorkspaceScreensDidSleepNotification,NSWorkspaceSessionDidResignActiveNotification]) {
+            [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){_exit(4);}];
+        }
         [NSTimer scheduledTimerWithTimeInterval:0.04 repeats:YES block:^(NSTimer *timer){
             static int64_t last=-1;
             int64_t now=cc_time(false);

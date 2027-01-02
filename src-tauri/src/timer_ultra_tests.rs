@@ -143,8 +143,8 @@ fn wall_jump_at_deadline_honors_manual_pause_and_scheduled_exception() {
         if manual {
             t.pause();
         }
-        assert_eq!(t.work, 0);
-        assert_eq!(t.cycles, 1);
+        assert_eq!(t.work, if manual { MIN } else { 0 });
+        assert_eq!(t.cycles, if manual { 0 } else { 1 });
         assert_eq!(t.blocked, !manual);
         assert!(t.rest.is_none());
         t.advance(sample(60200, 3600000), &p, false);

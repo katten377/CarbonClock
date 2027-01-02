@@ -1,3 +1,4 @@
+use crate::paint_watch::PaintWatch;
 use crate::platform::{tick, wide};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ use windows_sys::Win32::{
 #[derive(Serialize, Deserialize)]
 pub struct Spec {
     pub until: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
     pub hide: i64,
     pub dark: bool,
     pub ru: bool,
@@ -32,6 +35,7 @@ pub struct Spec {
 }
 pub struct Guard {
     pub id: String,
+    pub until: i64,
     child: Child,
     job: usize,
 }
@@ -64,7 +68,7 @@ impl Guard {
             }
             h as usize
         };
-        let mut guard = Self { id, child, job };
+        let mut guard = Self { id, until: spec.until, child, job };
         writeln!(
             guard.child.stdin.as_mut().unwrap(),
             "{}",
@@ -83,12 +87,11 @@ impl Guard {
             }
         }
     }
-    pub fn failed(&mut self) -> bool {
-        // Code 3 means the user or system interrupted the cover; do not
-        // mistake an intentional exit for failure to show it.
+    pub fn exit_code(&mut self) -> Option<i32> {
         match self.child.try_wait() {
-            Ok(Some(status)) => !status.success() && status.code() != Some(3),
-            Ok(None) | Err(_) => true,
+            Ok(Some(status)) => Some(status.code().unwrap_or(5)),
+            Ok(None) => None,
+            Err(_) => Some(5),
         }
     }
     pub fn ping(&mut self) -> bool {
@@ -111,7 +114,7 @@ impl Drop for Guard {
 }
 static SPEC: OnceLock<Spec> = OnceLock::new();
 static HEART: AtomicI64 = AtomicI64::new(0);
-static DRAW: AtomicI64 = AtomicI64::new(0);
+static PAINT: PaintWatch = PaintWatch::new();
 const HOLD_MS: i64 = 3000;
 static PRESSED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ESC: AtomicI64 = AtomicI64::new(0);
@@ -267,7 +270,7 @@ unsafe fn paint(h: HWND) {
     DeleteObject(bitmap);
     DeleteDC(mem);
     EndPaint(h, &ps);
-    DRAW.store(tick(), SeqCst);
+    PAINT.painted(h as usize, tick());
 }
 unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
@@ -276,10 +279,10 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_ERASEBKGND => 1,
-        WM_CLOSE | WM_DISPLAYCHANGE | WM_TIMECHANGE | WM_DPICHANGED | WM_ENDSESSION => {
-            std::process::exit(3)
-        }
-        WM_POWERBROADCAST if w as u32 == PBT_APMSUSPEND => std::process::exit(3),
+        WM_CLOSE => std::process::exit(3),
+        WM_DISPLAYCHANGE | WM_TIMECHANGE | WM_DPICHANGED => std::process::exit(4),
+        WM_ENDSESSION if w != 0 => std::process::exit(4),
+        WM_POWERBROADCAST if w as u32 == PBT_APMSUSPEND => std::process::exit(4),
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let r = button(h);
             let x = l as i16 as i32;
@@ -335,10 +338,10 @@ pub fn run() -> Result<()> {
     );
     let until = spec.until;
     let test = spec.test;
+    let duration = if spec.duration_ms > 0 { spec.duration_ms } else { (until-tick()).max(0) };
     let _ = SPEC.set(spec);
     let began = tick();
     HEART.store(began, SeqCst);
-    DRAW.store(0, SeqCst);
     std::thread::spawn(|| {
         for line in std::io::stdin().lock().lines() {
             if !line.is_ok_and(|x| x == ".") {
@@ -350,11 +353,11 @@ pub fn run() -> Result<()> {
     });
     std::thread::spawn(move || loop {
         let now = tick();
-        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst).max(began) > 1800 {
+        if now - HEART.load(SeqCst) > 1800 || !PAINT.healthy(now, began) {
             std::process::exit(5)
         }
         if now >= until {
-            std::process::exit(if DRAW.load(SeqCst) > 0 { 0 } else { 5 })
+            std::process::exit(if PAINT.complete(now, until, duration) { 0 } else { 5 })
         }
         std::thread::sleep(Duration::from_millis(25));
     });
@@ -387,6 +390,7 @@ pub fn run() -> Result<()> {
             );
         }
         ensure!(!monitors.is_empty(), "monitor");
+        PAINT.expected(monitors.len());
         let mut windows = vec![];
         for r in monitors {
             let h = CreateWindowExW(
@@ -440,6 +444,6 @@ pub fn run() -> Result<()> {
             std::thread::sleep(Duration::from_millis(25))
         }
     }
-    ensure!(DRAW.load(SeqCst) > 0 && tick()-DRAW.load(SeqCst) <= 1800 && tick()-HEART.load(SeqCst) <= 1800, "cover health");
+    ensure!(PAINT.complete(tick(), until, duration) && tick()-HEART.load(SeqCst) <= 1800, "cover health");
     Ok(())
 }

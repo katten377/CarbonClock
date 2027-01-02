@@ -18,6 +18,15 @@ jobs:
         shell: pwsh
       - run: node tests/ui-regression.mjs
       - run: node tests/css-compat.mjs
+      - name: Native reminder windows and runtime recovery
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $exe = (Resolve-Path "out/CarbonClock-$version-win-x64/CarbonClock.exe").Path
+          ./tests/cover.ps1 -Exe $exe -OutputPath (Join-Path $env:RUNNER_TEMP "cover-qa")
+          node tests/runtime-eye.mjs $exe
+          if ($LASTEXITCODE) {throw 'Native runtime regression'}
       - uses: actions/upload-artifact@v4
         with:
           name: CarbonClock-Windows

@@ -7,6 +7,7 @@ mod cover;
 mod db;
 mod file_op;
 mod model;
+mod paint_watch;
 #[cfg(test)]
 mod path_audit;
 #[cfg(windows)]

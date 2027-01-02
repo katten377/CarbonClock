@@ -68,6 +68,8 @@ export type View = {
   remaining: number;
   next: number | null;
   blocked: boolean;
+  screenPaused?: boolean;
+  retrying?: boolean;
   ver: number;
   history: number;
   failed: boolean;

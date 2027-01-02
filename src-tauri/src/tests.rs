@@ -531,26 +531,17 @@ fn audit_pomodoro_deadline_during_passive_reading() {
 }
 
 #[test]
-fn passive_activity_has_combined_break_but_background_idle_is_suppressed() {
-    let p = Prefs {
-        pomo: true,
-        work: 2,
-        interval: 1,
-        seconds: 20,
-        show_end: false,
-        ..Prefs::default()
-    };
+fn background_and_activity_both_protect_eyes() {
+    let p = Prefs { pomo: true, work: 2, interval: 1, seconds: 20,
+        show_end: false, ..Prefs::default() };
     let mut t = Timer::new(at(0));
-    // Input inactivity must not cause an eye-only cover with no active timer.
-    go_idle(&mut t, &p, 3 * MIN, 0);
+    go_idle(&mut t, &p, MIN, 0);
+    assert!(t.rest.as_ref().is_some_and(|r| r.eye && !r.pomo));
+    go_idle(&mut t, &p, 20_000, 0);
     assert!(t.rest.is_none());
-    assert_eq!(t.eye, 0);
     t.start(id());
     go_idle(&mut t, &p, 2 * MIN, 0);
-    let rest = t
-        .rest
-        .as_ref()
-        .expect("a running activity protects eyes even during passive reading");
+    let rest = t.rest.as_ref().unwrap();
     assert!(rest.pomo && rest.eye);
     assert_eq!(rest.hide_until - t.last.tick, p.seconds * 1000);
 }
@@ -580,28 +571,86 @@ fn passive_activity_eye_deadline_and_second_interval_after_manual_end() {
 }
 
 #[test]
-fn background_idle_does_not_accrue_and_explicit_activity_does() {
+fn background_eye_deadline_identical_for_all_idle_states() {
     let p = Prefs { interval: 1, seconds: 40, ..Prefs::default() };
-    let mut t = Timer::new(at(0));
-    go_idle(&mut t, &p, 3 * MIN, 0);
-    assert!(!t.eye_counting());
-    assert_eq!(t.eye, 0);
-    assert!(t.rest.is_none());
+    for idle in [-1, 0, MIN, 2*60*MIN] {
+        for paused in [false, true] {
+            let mut t = Timer::new(at(0));
+            if paused { t.start(id()); t.pause(); }
+            for i in 1..=5 {
+                let mut s = at(i*10_000); s.idle=idle;
+                t.advance(s, &p, false);
+            }
+            assert!(t.eye_counting());
+            assert_eq!(t.eye,50_000);
+            let mut s=at(MIN); s.idle=idle; t.advance(s,&p,false);
+            assert!(t.rest.as_ref().is_some_and(|r|r.eye && !r.from_work));
+            go_idle(&mut t,&p,40_000+MIN,0);
+            assert!(t.rest.as_ref().is_some_and(|r|r.eye));
+            assert!(!t.running);
+            if paused { assert_eq!(t.current.as_ref().unwrap().total(),0); }
+        }
+    }
+}
+
+#[test]
+fn awake_worker_gap_preserves_eye_deadline_without_phantom_study() {
+    let p=Prefs { interval:1, seconds:20, ..Prefs::default() };
+    let mut t=Timer::new(at(0));
     t.start(id());
-    go_idle(&mut t, &p, 20_000, 0);
-    assert!(t.eye_counting());
-    assert_eq!(t.eye, 20_000);
-    t.pause();
-    go_idle(&mut t, &p, 2 * MIN, 0);
-    assert!(!t.eye_counting());
-    assert_eq!(t.eye, 0);
+    go(&mut t,&p,50_000);
+    let mut s=at(61_000); s.idle=-1;
+    t.advance(s,&p,false);
+    assert!(t.rest.as_ref().is_some_and(|r|r.eye));
+    assert_eq!(t.current.as_ref().unwrap().total(),50_000);
+    assert!(!t.running);
+}
+
+#[test]
+fn aborted_combined_rest_retries_without_double_credit_and_resets_after_success() {
+    let p=Prefs { interval:1, seconds:20, pomo:true, work:1, short:1, ..Prefs::default() };
+    let mut t=Timer::new(at(0)); t.start(id());
+    go(&mut t,&p,MIN);
+    assert_eq!(t.cycles,1);
+    let first=t.rest.as_ref().unwrap().id.clone();
+    t.abort_rest(MIN);
+    assert!(t.rest.is_none() && !t.running);
+    assert_eq!(t.retry_remaining(),Some((30_000,false)));
+    go_idle(&mut t,&p,29_999,0);
     assert!(t.rest.is_none());
-    t.resume();
-    go_idle(&mut t, &p, MIN - 1, 0);
-    assert!(t.running && t.rest.is_none());
-    go_idle(&mut t, &p, 1, 0);
-    assert!(t.rest.as_ref().is_some_and(|r| r.eye && !r.pomo));
-    assert_eq!(t.current.as_ref().unwrap().total(), MIN + 20_000);
+    go_idle(&mut t,&p,1,0);
+    assert!(t.rest.as_ref().is_some_and(|r|r.eye && r.pomo && r.id!=first));
+    assert_eq!(t.cycles,1);
+    t.abort_rest(t.last.tick);
+    assert_eq!(t.retry_remaining(),Some((60_000,false)));
+    go_idle(&mut t,&p,60_000,0);
+    assert_eq!(t.cycles,1);
+    assert!(t.rest.is_some());
+    go(&mut t,&p,MIN);
+    assert!(t.rest.is_none() && t.retry_remaining().is_none());
+    assert_eq!(t.eye,0);
+}
+
+#[test]
+fn failed_eye_cover_then_sleep_or_mute_cancels_pending() {
+    let p=Prefs { interval:1, seconds:20, ..Prefs::default() };
+    for sleep in [true,false] {
+        let mut t=Timer::new(at(0)); go(&mut t,&p,MIN); t.abort_rest(MIN);
+        if sleep { let mut s=at(MIN+1); s.asleep=true; t.advance(s,&p,false); }
+        else { let q=Prefs { muted:true, ..p.clone() }; t.prefs_changed(&p,&q); }
+        assert!(t.retry_remaining().is_none());
+        assert_eq!(t.eye,0);
+    }
+}
+
+#[test]
+fn rejected_pause_at_pomodoro_deadline_does_not_consume_cycle() {
+    let p=Prefs { pomo:true,work:1, ..plain() };
+    let mut t=Timer::new(at(0)); t.start(id());
+    go(&mut t,&p,MIN-1); t.advance(at(MIN),&p,true);
+    assert!(t.running && t.rest.is_none()); assert_eq!(t.cycles,0);
+    t.advance(at(MIN+1),&p,false);
+    assert!(t.rest.as_ref().is_some_and(|r|r.pomo)); assert_eq!(t.cycles,1);
 }
 
 #[test]
@@ -850,4 +899,36 @@ fn hotkey_parser_preserves_legacy_and_requires_safe_canonical_chords() {
     profile.validate().unwrap();
     let raw = serde_json::to_string(&Profile::default()).unwrap();
     assert!(raw.contains("\"hotkey\":\"M\""));
+}
+
+#[test]
+fn stopped_pomodoro_retry_preserves_only_eye_obligation() {
+    for eyes in [false,true] {
+        let p=Prefs { eyes, pomo:true, work:1, interval:1, ..Prefs::default() };
+        let mut t=Timer::new(at(0)); t.start(id()); go(&mut t,&p,MIN);
+        t.abort_rest(MIN); t.stop(false);
+        go(&mut t,&p,30_000);
+        if eyes { assert!(t.rest.as_ref().is_some_and(|r|r.eye && !r.pomo)); }
+        else { assert!(t.rest.is_none() && t.retry_remaining().is_none()); }
+        assert_eq!(t.cycles,0);
+    }
+}
+
+#[test]
+fn confirmed_cover_after_awake_gap_not_retried() {
+    let p=Prefs { interval:1,seconds:20, ..Prefs::default() };
+    let mut t=Timer::new(at(0)); go(&mut t,&p,MIN);
+    t.confirm_rest(at(MIN+30_000),&p);
+    assert!(t.rest.is_none() && t.retry_remaining().is_none());
+    assert_eq!(t.eye,10_000);
+}
+
+#[test]
+fn eye_only_retry_does_not_lose_pomodoro_work_after_manual_resume() {
+    let p=Prefs { interval:1,pomo:true,work:25,sync_breaks:false, ..Prefs::default() };
+    let mut t=Timer::new(at(0));t.start(id());go(&mut t,&p,MIN);
+    assert!(t.rest.as_ref().is_some_and(|r|r.eye && !r.pomo));assert_eq!(t.work,MIN);
+    t.abort_rest(MIN);t.resume();go(&mut t,&p,10_000);
+    assert_eq!(t.work,MIN+10_000);
+    assert_eq!(t.current.as_ref().unwrap().total(),MIN+10_000);
 }

@@ -8,7 +8,8 @@
 // Stub the Rust callbacks that the included native adapter normally links.
 void cc_event(int event){(void)event;}
 void cc_hotkey(int32_t id){(void)id;}
-void cc_painted(void){}
+void cc_painted(uintptr_t window){(void)window;}
+void cc_expected(size_t count){(void)count;}
 
 int main(void) {
     if(cc_wait_file(^(CCFileDone finish){(void)finish;_exit(1);})!=NULL)

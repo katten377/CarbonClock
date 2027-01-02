@@ -69,6 +69,7 @@ try {
         transformCallback(cb) { callbacks.set(++id, cb); return id; },
         async invoke(op, args) {
           if (op === "plugin:event|listen") {
+            if (mode === "fallback" && args.event === "clock") throw Error("synthetic event failure");
             listeners.set(args.event, [...(listeners.get(args.event) || []), args.handler]);
             return args.handler;
           }
@@ -158,6 +159,46 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
     console.log("PASS archive/unarchive preserves edits, rejects invalid forms, Enter still saves");
+  }
+  {
+    const { page, errors } = await fixture("eyes");
+    const patch = async (delta) => page.evaluate(delta => {
+      Object.assign(window.__qa.view,delta);
+      window.__qa.emit("clock",window.__qa.view);
+    },delta);
+    await patch({next:59001,eyeNext:true});
+    await page.getByText("Eye break in",{exact:false}).first().waitFor();
+    await page.getByText("01:00",{exact:true}).first().waitFor();
+    await patch({current:{id:"synthetic",subject:"11111111-1111-4111-8111-111111111111",segments:[]},running:false,next:58000,eyeNext:true});
+    await page.getByText("00:58",{exact:true}).first().waitFor();
+    await patch({retrying:true,next:29000});
+    await page.getByText("Retry break in",{exact:false}).waitFor();
+    await patch({screenPaused:true,next:null,retrying:false});
+    await page.getByText("Screen unavailable",{exact:true}).waitFor();
+    await page.evaluate(() => {
+      const v=window.__qa.view; v.current=null;v.profile.subjects=[];v.screenPaused=false;v.next=60000;v.eyeNext=true;
+      window.__qa.emit("clock",v);
+    });
+    await page.getByText("What will you work on?",{exact:true}).waitFor();
+    await page.getByText("01:00",{exact:true}).first().waitFor();
+    await page.evaluate(() => {
+      const v=window.__qa.view;v.blocked=true;v.profile.prefs.muted=true;v.next=null;
+      window.__qa.emit("clock",v);
+    });
+    await page.getByText("Breaks disabled",{exact:true}).waitFor();
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log("PASS eye countdown while stopped, paused, no subjects, retry, screen lock and mute");
+  }
+
+  {
+    const { page, errors } = await fixture("fallback");
+    await page.evaluate(() => {window.__qa.view.next=123000;window.__qa.view.eyeNext=true;});
+    await page.getByText("02:03",{exact:true}).first().waitFor({timeout:3000});
+    assert.equal(await page.getByText("Could not connect to CarbonClock",{exact:true}).count(),0);
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log("PASS event listener failure recovers by polling");
   }
 } finally {
   await browser?.close();

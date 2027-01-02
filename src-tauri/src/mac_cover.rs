@@ -1,3 +1,4 @@
+use crate::paint_watch::PaintWatch;
 use crate::platform::tick;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub struct Spec {
     pub until: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
     pub hide: i64,
     pub dark: bool,
     pub ru: bool,
@@ -21,6 +24,7 @@ pub struct Spec {
 }
 pub struct Guard {
     pub id: String,
+    pub until: i64,
     child: Child,
 }
 impl Guard {
@@ -29,7 +33,7 @@ impl Guard {
             .arg("--cover")
             .stdin(Stdio::piped())
             .spawn()?;
-        let mut g = Self { id, child };
+        let mut g = Self { id, until: spec.until, child };
         writeln!(
             g.child.stdin.as_mut().unwrap(),
             "{}",
@@ -56,14 +60,14 @@ impl Guard {
             }
         }
     }
-    pub fn failed(&mut self) -> bool {
-        // Code 3 means the user or system interrupted the cover; do not
-        // mistake an intentional exit for failure to show it.
+    pub fn exit_code(&mut self) -> Option<i32> {
         match self.child.try_wait() {
-            Ok(Some(status)) => !status.success() && status.code() != Some(3),
-            Ok(None) | Err(_) => true,
+            Ok(Some(status)) => Some(status.code().unwrap_or(5)),
+            Ok(None) => None,
+            Err(_) => Some(5),
         }
     }
+
 }
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -72,11 +76,11 @@ impl Drop for Guard {
     }
 }
 static HEART: AtomicI64 = AtomicI64::new(0);
-static DRAW: AtomicI64 = AtomicI64::new(0);
+static PAINT: PaintWatch = PaintWatch::new();
 #[no_mangle]
-pub extern "C" fn cc_painted() {
-    DRAW.store(tick(), SeqCst)
-}
+pub extern "C" fn cc_painted(window: usize) { PAINT.painted(window, tick()); }
+#[no_mangle]
+pub extern "C" fn cc_expected(count: usize) { PAINT.expected(count); }
 extern "C" {
     fn cc_break(end: i64, hide: i64, dark: bool, ru: bool, test: bool, eye: bool, accent: u32);
 }
@@ -87,7 +91,6 @@ pub fn run() -> Result<()> {
     let now = tick();
     ensure!(spec.until > now && spec.until - now <= 7200000, "deadline");
     HEART.store(now, SeqCst);
-    DRAW.store(0, SeqCst);
     std::thread::spawn(|| {
         for l in std::io::stdin().lock().lines() {
             if !l.is_ok_and(|l| l == ".") {
@@ -98,14 +101,15 @@ pub fn run() -> Result<()> {
         std::process::exit(5);
     });
     let end = spec.until;
+    let duration = if spec.duration_ms > 0 { spec.duration_ms } else { (end-now).max(0) };
     let began = now;
     std::thread::spawn(move || loop {
         let now = tick();
-        if now - HEART.load(SeqCst) > 1800 || now - DRAW.load(SeqCst).max(began) > 1800 {
+        if now - HEART.load(SeqCst) > 1800 || !PAINT.healthy(now, began) {
             std::process::exit(5)
         }
         if now >= end {
-            std::process::exit(if DRAW.load(SeqCst) > 0 { 0 } else { 5 })
+            std::process::exit(if PAINT.complete(now, end, duration) { 0 } else { 5 })
         }
         std::thread::sleep(Duration::from_millis(25));
     });

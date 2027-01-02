@@ -73,8 +73,9 @@
         hint = "";
       }
     });
+    void listener.catch(() => { if (editing) stop(); });
     return () => {
-      void listener.then((off) => off());
+      void listener.then((off) => off()).catch(() => {});
     };
   });
   onDestroy(() => {

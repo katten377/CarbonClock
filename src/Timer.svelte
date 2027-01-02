@@ -238,6 +238,33 @@
     <circle r="4" fill="var(--accent)" /><circle r="1.5" fill="var(--deep)" />
   </svg>
 {/snippet}
+{#snippet breakStatus()}
+  {#if v.failed}
+    {$lang("Ошибка сохранения", "Saving stopped")}
+  {:else if v.rest}
+    {$lang("Отдых", "Break")} · {countdown(v.remaining)}
+  {:else if p.muted}
+    {$lang("Перерывы выключены", "Breaks disabled")}
+  {:else if v.blocked && (p.eyes || p.pomo)}
+    {$lang("Без перерывов по расписанию", "Scheduled exception")}
+    {limit ? $lang("до ", "until ") + limit : ""}
+  {:else if v.screenPaused && (p.eyes || p.pomo)}
+    {$lang("Экран отключён или заблокирован", "Screen unavailable")}
+  {:else if v.next != null}
+    <Icon name={v.eyeNext ? "eye" : "clock"} size={16} />
+    {v.retrying ? $lang("Повтор перерыва через", "Retry break in") :
+      v.eyeNext ? $lang("До отдыха для глаз", "Eye break in") :
+      v.longNext ? $lang("До длинного отдыха", "Long break in") :
+      $lang("До перерыва", "Next break in")}
+    <span class="digits">{countdown(v.next)}</span>
+  {:else if v.current && !v.running}
+    {$lang("На паузе", "Paused")}
+  {:else if v.running}
+    {$lang("Идёт занятие", "In progress")}
+  {:else}
+    <Icon name="eye" size={16} />{p.eyes ? $lang("Защита глаз включена", "Eye protection on") : $lang("Защита глаз выключена", "Eye protection off")}
+  {/if}
+{/snippet}
 <main class="timer">
   {#if !active && !archive}
     <div class="welcome">
@@ -266,13 +293,7 @@
       </form>
     </div>
     <footer class="welcome-foot">
-      <span>
-        <Icon name="eye" size={16} />{v.blocked
-          ? $lang("Без перерывов по расписанию", "Scheduled exception")
-          : p.eyes && !p.muted
-            ? $lang("Защита глаз включена", "Eye protection on")
-            : $lang("Защита глаз выключена", "Eye protection off")}
-      </span>
+      <span>{@render breakStatus()}</span>
       {#if list.length}<button class="plain" onclick={() => (archive = true)}>
           {$lang("Архив", "Archive")}
         </button>{:else}<small>
@@ -294,21 +315,7 @@
             ).slice(-6)}
           </div>
           <div class="hint">
-            {#if v.rest}{$lang("Отдых", "Break")} · {countdown(v.remaining)}
-            {:else if v.blocked}{$lang("Без перерывов", "Breaks paused")}
-              {limit ? $lang("до ", "until ") + limit : ""}
-            {:else if v.current && !v.running}{$lang("На паузе", "Paused")}
-            {:else if p.muted}{$lang("Перерывы выключены", "Breaks disabled")}
-            {:else if v.next != null}<Icon
-                name={v.eyeNext ? "eye" : "clock"}
-                size={16}
-              />{v.eyeNext
-                ? $lang("До отдыха для глаз", "Eye break in")
-                : v.longNext
-                  ? $lang("До длинного отдыха", "Long break in")
-                  : $lang("До перерыва", "Next break in")}
-              <span class="digits">{countdown(v.next)}</span>
-            {:else if v.running}{$lang("Идёт занятие", "In progress")}{/if}
+            {@render breakStatus()}
           </div>
         </div>
         <div class="actions">

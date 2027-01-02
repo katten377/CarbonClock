@@ -72,10 +72,32 @@
         }, 50);
       }),
     ];
-    Promise.allSettled(listeners)
-      .then(results => { if(results.some(r => r.status === "rejected")) error.set("stopped"); return cmd("get"); })
-      .then((v) => { if (!receivedClock) apply(v as View); });
-    return () => listeners.forEach((l) => l.then((f) => f()).catch(() => {}));
+    let disposed = false, polling = false;
+    let fallback: ReturnType<typeof setInterval> | undefined;
+    async function poll() {
+      if (disposed || polling) return;
+      polling = true;
+      const v = await cmd("get");
+      if (!disposed && v) { apply(v as View); if ($error === "stopped") error.set(""); }
+      polling = false;
+    }
+    Promise.allSettled(listeners).then(results => {
+      if (disposed) return;
+      if (results[0]?.status === "rejected") {
+        error.set("stopped");
+        fallback = setInterval(poll, 1000);
+        void poll();
+      } else {
+        void cmd("get").then(v => {
+          if (!disposed && !receivedClock && v) apply(v as View);
+        });
+      }
+    });
+    return () => {
+      disposed = true;
+      if (fallback) clearInterval(fallback);
+      listeners.forEach(l => l.then(f => f()).catch(() => {}));
+    };
   });
   let active = $derived(
     $clock?.profile.subjects.find(
@@ -98,7 +120,7 @@
     if (!$clock?.mini || $clock.through) menu = false;
   });
   let noticeCode = $derived(
-    $clock?.failed ? "disk" : $error || $clock?.notice || (historyFailed ? "historyLoad" : ""),
+    $clock?.failed ? "disk" : $clock?.notice === "cover" ? "cover" : $error || $clock?.notice || (historyFailed ? "historyLoad" : ""),
   );
   let isError = $derived(!["restored", "recovered"].includes(noticeCode));
   let message = $derived(
@@ -146,8 +168,9 @@
     )[noticeCode] || $lang("Не удалось выполнить действие", "Action failed"),
   );
   function dismiss() {
-    error.set("");
-    cmd("ack");
+    const shown = noticeCode;
+    if ($clock?.notice === shown) cmd("ack", { notice: shown });
+    if ($error === shown) error.set("");
   }
   function shortcut(e: KeyboardEvent) {
     if (e.ctrlKey && ["1", "2", "3"].includes(e.key)) {
@@ -204,7 +227,7 @@
             ? message
             : active?.name || "CarbonClock"}
           onmousedown={(e) => {
-            if (e.button === 0) getCurrentWindow().startDragging();
+            if (e.button === 0) getCurrentWindow().startDragging().catch(() => error.set("mini"));
           }}
         >
           {#if $error || $clock.failed}

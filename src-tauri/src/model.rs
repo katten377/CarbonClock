@@ -428,6 +428,10 @@ pub struct Timer {
     pub cycles: i64,
     pub blocked: bool,
     pub last: Sample,
+    pub retry_at: i64,
+    pending: Option<Rest>,
+    eye_at_rest: i64,
+    failures: u32,
     pub version: u64,
     join: bool,
     anchor: DateTime<FixedOffset>,
@@ -442,6 +446,10 @@ impl Timer {
             eye: 0,
             cycles: 0,
             blocked: false,
+            retry_at: 0,
+            pending: None,
+            eye_at_rest: 0,
+            failures: 0,
             version: 0,
             join: false,
             anchor: s.wall,
@@ -462,6 +470,7 @@ impl Timer {
     }
     pub fn pause(&mut self) {
         self.running = false;
+        if let Some(r) = self.pending.as_mut() { r.from_work = false; }
         self.join = false;
         self.version += 1
     }
@@ -469,14 +478,36 @@ impl Timer {
         self.pause();
         if !switching {
             self.work = 0;
-            self.cycles = 0
+            self.cycles = 0;
+            if let Some(r) = self.pending.as_mut() { r.pomo = false; }
+            if self.pending.as_ref().is_some_and(|r| !r.eye) {
+                self.pending = None;
+                self.retry_at = 0;
+                self.failures = 0;
+            }
         }
         self.current.take()
     }
     pub fn cancel(&mut self) {
-        if self.rest.take().is_some() {
-            self.pause()
+        self.pending = None;
+        self.retry_at = 0;
+        self.failures = 0;
+        self.eye_at_rest = 0;
+        if self.rest.take().is_some() { self.pause() }
+    }
+    // A native cover request is not evidence that a rest happened.
+    pub fn abort_rest(&mut self, now: i64) {
+        if let Some(r) = self.rest.take() {
+            self.eye = self.eye.max(self.eye_at_rest);
+            self.pause();
+            self.pending = Some(r);
+            self.failures = self.failures.saturating_add(1);
+            let delay = 30_000_i64 * (1_i64 << (self.failures - 1).min(4));
+            self.retry_at = now.saturating_add(delay.min(300_000));
         }
+    }
+    pub fn retry_remaining(&self) -> Option<(i64, bool)> {
+        self.pending.as_ref().map(|r| ((self.retry_at - self.last.tick).max(0), !r.pomo))
     }
     pub fn reset(&mut self) {
         self.cancel();
@@ -493,7 +524,17 @@ impl Timer {
             self.cycles = 0
         }
         if p.eyes != old.eyes || p.interval != old.interval {
-            self.eye = 0
+            self.eye = 0;
+            self.eye_at_rest = 0;
+            if let Some(r) = self.pending.as_mut() { r.eye = false; }
+        }
+        if p.pomo != old.pomo || p.work != old.work || p.cycles != old.cycles {
+            if let Some(r) = self.pending.as_mut() { r.pomo = false; }
+        }
+        if self.pending.as_ref().is_some_and(|r| !r.eye && !r.pomo) {
+            self.pending = None;
+            self.retry_at = 0;
+            self.failures = 0;
         }
         if let Some(r) = self.rest.as_mut() {
             let old_cover = (r.eye, r.pomo, r.hide_until, r.until);
@@ -527,16 +568,14 @@ impl Timer {
             self.version += 1
         }
     }
-    // A running activity explicitly represents screen time, including passive
-    // reading, videos and thinking. Only the background eye timer uses input
-    // inactivity as a proxy for absence. Sleep/lock still resets both clocks.
-    pub fn eye_counting(&self) -> bool {
-        !self.last.asleep && (self.running || (0..MIN).contains(&self.last.idle))
-    }
+    // Lack of keyboard/mouse input does not imply lack of screen exposure.
+    // OS sleep, lock or display-off still resets both clocks.
+    pub fn eye_counting(&self) -> bool { !self.last.asleep }
 
     // Align the deadlines without crediting unfinished work to a Pomodoro cycle.
     pub fn eye_remaining(&self, p: &Prefs) -> i64 {
         let eye = p.interval * MIN - self.eye;
+        if self.pending.is_some() { return (self.retry_at - self.last.tick).max(0); }
         let work = p.work * MIN - self.work;
         if self.running && p.pomo && p.sync_breaks && work <= eye + 5 * MIN {
             work
@@ -544,12 +583,33 @@ impl Timer {
             eye
         }
     }
+    pub fn confirm_rest(&mut self, s: Sample, p: &Prefs) {
+        let Some(r) = self.rest.as_ref() else { return; };
+        if s.tick < r.until { return; }
+        let dt = s.tick - self.last.tick;
+        let elapsed = s.elapsed - self.last.elapsed;
+        if s.asleep || self.last.asleep || dt < 0 || elapsed < 0 || (elapsed-dt).abs() > 1000 {
+            self.advance(s, p, false);
+            return;
+        }
+        let after = s.tick-r.until;
+        let auto = r.from_work && p.auto_resume && dt <= 10000 && (0..MIN).contains(&s.idle)
+            && !p.muted && !p.suppressed(s.wall);
+        self.last = s;
+        self.anchor = self.last.wall;
+        self.cancel();
+        self.apply_rule(p);
+        if p.eyes && !self.blocked && !p.muted {
+            self.eye = self.eye.saturating_add(after).min(p.interval*MIN);
+        }
+        if auto { self.resume(); }
+    }
     pub fn advance(&mut self, s: Sample, p: &Prefs, command_pause: bool) {
         let dt = s.tick - self.last.tick;
-        let discontinuity = s.elapsed - self.last.elapsed - dt > 1000
-            || !(0..=10000).contains(&dt)
-            || s.asleep
-            || self.last.asleep;
+        let elapsed = s.elapsed - self.last.elapsed;
+        let discontinuity = dt < 0 || elapsed < 0 || (elapsed - dt).abs() > 1000
+            || s.asleep || self.last.asleep;
+        let awake_gap = !discontinuity && dt > 10000;
         let jump = (s.wall.timestamp_millis() - self.anchor.timestamp_millis() - dt).abs() > 1000
             || s.wall.offset() != self.last.wall.offset()
             || s.zone != self.last.zone;
@@ -563,6 +623,13 @@ impl Timer {
             self.apply_rule(p);
             return;
         }
+        // Do not add unsampled time to study history, but retain awake eye time.
+        if awake_gap {
+            if self.rest.is_some() { self.abort_rest(s.tick); }
+            if self.running { self.pause(); }
+            self.anchor = self.last.wall;
+            self.join = false;
+        }
         let working = self.running;
         let suppressed = self.blocked || p.muted;
         if working && dt > 0 {
@@ -571,23 +638,23 @@ impl Timer {
                 .unwrap()
                 .append(self.anchor, dt, self.join, &self.last.zone);
             self.join = true;
-            if !suppressed && p.pomo {
-                self.work += dt
+            if !suppressed && p.pomo && !self.pending.as_ref().is_some_and(|r| r.pomo) {
+                self.work = self.work.saturating_add(dt).min(p.work*MIN)
             }
         }
         self.anchor += chrono::Duration::milliseconds(dt);
         if jump {
             self.anchor = s.wall;
             self.join = false;
-            self.cancel()
+            self.abort_rest(s.tick);
         }
         self.last = s;
-        let finished = self.work >= p.work * MIN && p.pomo && !suppressed && working;
+        let finished = self.work >= p.work * MIN && p.pomo && !suppressed && working && self.pending.is_none();
         if finished {
             // A wall-clock correction must not consume a completed monotonic interval
             // without its break. Defer until a stable sample unless the user pauses
             // or enters a scheduled exception.
-            if jump && !command_pause && !p.suppressed(self.last.wall) {
+            if (jump || command_pause) && !p.suppressed(self.last.wall) {
                 self.work = p.work * MIN;
             } else {
                 self.cycles += 1;
@@ -595,7 +662,11 @@ impl Timer {
             }
         }
         self.apply_rule(p);
-        if self.blocked || p.muted || suppressed || jump {
+        if self.blocked || p.muted || suppressed { return; }
+        if jump {
+            if p.eyes && self.rest.is_none() && self.pending.is_none() {
+                self.eye = self.eye.saturating_add(dt).min(p.interval * MIN);
+            }
             return;
         }
         let idle = self.last.idle;
@@ -609,23 +680,32 @@ impl Timer {
             }
             return;
         }
-        let pomo = finished && !command_pause;
-        let eye_counting = self.eye_counting();
-        if !eye_counting {
-            if idle >= MIN.max(p.seconds * 1000) {
-                self.eye = 0
-            }
-            if !pomo {
+        if p.eyes && self.eye_counting() {
+            self.eye = self.eye.saturating_add(dt).min(p.interval * MIN + 5 * MIN);
+        }
+        if let Some(retry) = self.pending.clone() {
+            if command_pause || self.last.tick < self.retry_at { return; }
+            self.pending = None;
+            self.retry_at = 0;
+            let eye = p.eyes && (retry.eye || self.eye >= p.interval * MIN || retry.pomo && p.sync_breaks);
+            let new_pomo = !retry.pomo && p.pomo && working && self.work >= p.work*MIN;
+            let pomo = p.pomo && (retry.pomo || new_pomo);
+            let long = if new_pomo {
+                self.cycles += 1;
+                self.work = 0;
+                self.cycles % p.cycles == 0
+            } else { retry.long };
+            if eye || pomo {
+                self.begin_rest(p, eye, pomo, long, retry.from_work || working);
                 return;
             }
+            self.failures = 0;
         }
-        if p.eyes && eye_counting {
-            self.eye += dt
-        }
+        let pomo = finished && !command_pause;
+        let eye_counting = self.eye_counting();
         // A pause/stop/exit command at the exact eye deadline must still
         // succeed. Do not start a cover until that command has been applied;
-        // keep the accumulated eye time, so recent input can trigger the eye
-        // break on the next sample even outside the activity.
+        // keep the accumulated eye time for the next sample outside the activity.
         if command_pause {
             return;
         }
@@ -637,6 +717,10 @@ impl Timer {
             return;
         }
         let long = pomo && self.cycles % p.cycles == 0;
+        self.begin_rest(p, eye, pomo, long, working && !command_pause);
+    }
+
+    fn begin_rest(&mut self, p: &Prefs, eye: bool, pomo: bool, long: bool, from_work: bool) {
         let length = if pomo {
             if long {
                 p.long
@@ -647,6 +731,7 @@ impl Timer {
             0
         } * MIN;
         let eye_ms = if eye { p.seconds * 1000 } else { 0 };
+        self.eye_at_rest = self.eye;
         if length >= p.seconds * 1000 || eye {
             self.eye = 0
         }
@@ -664,7 +749,7 @@ impl Timer {
             } else {
                 0
             },
-            from_work: working && !command_pause,
+            from_work,
         });
     }
 }

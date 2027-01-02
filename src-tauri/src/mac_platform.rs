@@ -86,7 +86,8 @@ pub fn file(save: bool) -> Option<PathBuf> {
         if p.is_null() {
             return None;
         }
-        let path = std::ffi::CStr::from_ptr(p).to_str().ok().map(PathBuf::from);
+        use std::os::unix::ffi::OsStrExt;
+        let path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(p).to_bytes())));
         free(p);
         path
     }
